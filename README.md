@@ -60,17 +60,20 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-openapi-validator/blo
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-openapi-validator` | none | — | — | 1.27 |
+| `github.com/bowerbird-si/laravel-go-openapi-validator` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-21 tests · 137 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+25 tests · 137 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
 ## Related packages
 
 - [`laravel-rust-openapi-validator`](https://github.com/bowerbird-si/laravel-rust-openapi-validator): the Rust version of this package.
+- [`laravel-go-openapi-builder`](https://github.com/bowerbird-si/laravel-go-openapi-builder): build and serve OpenAPI 3.1 documents from Laravel for Go routes.
+- [`laravel-go-json-schema`](https://github.com/bowerbird-si/laravel-go-json-schema): JSON Schema validator powering draft-04/07 keyword and format checks.
+- [`laravel-go-uri`](https://github.com/bowerbird-si/laravel-go-uri): RFC 3986 URI parser used for URI format and path matching.
 <!-- /kit:related -->
 
 ## Contributing
