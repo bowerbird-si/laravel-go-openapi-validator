@@ -1,0 +1,13 @@
+{
+    "name": "bowerbird-si/laravel-go-openapi-validator-conformance",
+    "description": "The PHP oracle for laravel-go-openapi-validator's conformance fixtures.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "league/openapi-psr7-validator": "0.24"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
