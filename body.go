@@ -24,6 +24,7 @@ func validateBody(
 	mediaTypeSpecs map[string]*MediaType,
 	headers http.Header,
 	body *io.ReadCloser,
+	parsedForm *multipart.Form,
 	sv *SchemaValidator,
 	limits Limits,
 ) error {
@@ -67,7 +68,7 @@ func validateBody(
 	lowerCT := strings.ToLower(contentType)
 	switch {
 	case strings.HasPrefix(lowerCT, "multipart/"):
-		return validateMultipartBody(addr, addrStr, mtSpec, contentType, rawCT, rawBody, sv, limits)
+		return validateMultipartBody(addr, addrStr, mtSpec, contentType, rawCT, rawBody, parsedForm, sv, limits)
 	case lowerCT == "application/x-www-form-urlencoded":
 		return validateFormUrlencodedBody(addr, addrStr, mtSpec, contentType, rawBody, sv, limits)
 	default:
@@ -235,6 +236,7 @@ func validateMultipartBody(
 	contentType string,
 	rawContentType string,
 	rawBody []byte,
+	parsedForm *multipart.Form,
 	sv *SchemaValidator,
 	limits Limits,
 ) error {
@@ -244,6 +246,9 @@ func validateMultipartBody(
 	}
 
 	if len(rawBody) == 0 {
+		if parsedForm != nil {
+			return validateParsedMultipartForm(addr, addrStr, contentType, parsedForm, schema, sv, limits)
+		}
 		return nil
 	}
 
@@ -467,6 +472,67 @@ func validateMultipartBody(
 		}
 	}
 
+	return nil
+}
+
+func validateParsedMultipartForm(
+	addr OperationAddress,
+	addrStr string,
+	contentType string,
+	form *multipart.Form,
+	schema *Schema,
+	sv *SchemaValidator,
+	limits Limits,
+) error {
+	totalParts := 0
+	for _, vals := range form.Value {
+		totalParts += len(vals)
+	}
+	for _, files := range form.File {
+		totalParts += len(files)
+	}
+	if totalParts > limits.MaxMultipartParts {
+		return fmt.Errorf("%w: multipart form exceeded MaxMultipartParts (%d)", ErrLimitExceeded, limits.MaxMultipartParts)
+	}
+
+	body := make(map[string]any, len(form.Value)+len(form.File))
+	for k, vals := range form.Value {
+		if len(vals) == 1 {
+			body[k] = vals[0]
+		} else if len(vals) > 1 {
+			arr := make([]any, len(vals))
+			for i, v := range vals {
+				arr[i] = v
+			}
+			body[k] = arr
+		}
+	}
+	for k, files := range form.File {
+		if len(files) == 1 {
+			body[k] = "~~~binary~~~"
+		} else if len(files) > 1 {
+			arr := make([]any, len(files))
+			for i := range files {
+				arr[i] = "~~~binary~~~"
+			}
+			body[k] = arr
+		}
+	}
+
+	if err := sv.Validate(body, schema); err != nil {
+		var se *SchemaError
+		if errors.As(err, &se) {
+			return &ValidationError{
+				Sentinel:    ErrInvalidBody,
+				Part:        PartBody,
+				Address:     addr,
+				ContentType: contentType,
+				Message:     fmt.Sprintf(`Body does not match schema for content-type "%s" for %s`, contentType, addrStr),
+				Cause:       se,
+			}
+		}
+		return err
+	}
 	return nil
 }
 

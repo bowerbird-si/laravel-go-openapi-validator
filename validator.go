@@ -509,7 +509,7 @@ func (v *ServerRequestValidator) validateOperation(addr OperationAddress, req *h
 	if err != nil {
 		return err
 	}
-	if err := validateBody(addr, addr.String(), bodySpecs, req.Header, &req.Body, v.sv, v.limits); err != nil {
+	if err := validateBody(addr, addr.String(), bodySpecs, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
 		return err
 	}
 
@@ -573,11 +573,19 @@ func (v *RequestValidator) Validate(req *http.Request) (OperationAddress, error)
 	finder := NewPathFinder(v.inner.doc, rawURI, method)
 	matches := finder.Search()
 	if len(matches) == 0 {
+		if len(finder.PathMatches()) > 0 {
+			return OperationAddress{}, &ValidationError{
+				Sentinel: ErrNoOperation,
+				Part:     PartRouting,
+				Address:  NewOperationAddress(path, method),
+				Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s,%s]", path, method),
+			}
+		}
 		return OperationAddress{}, &ValidationError{
-			Sentinel: ErrNoOperation,
+			Sentinel: ErrNoPath,
 			Part:     PartRouting,
 			Address:  NewOperationAddress(path, method),
-			Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s,%s]", path, method),
+			Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s]", path),
 		}
 	}
 
@@ -693,7 +701,7 @@ func (v *ResponseValidator) Validate(opAddr OperationAddress, resp *http.Respons
 	if err := validateResponseHeaders(respAddr.OperationAddress, respAddr.String(), respSpec.Headers, resp.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	return validateBody(respAddr.OperationAddress, respAddr.String(), respSpec.Content, resp.Header, &resp.Body, v.sv, v.limits)
+	return validateBody(respAddr.OperationAddress, respAddr.String(), respSpec.Content, resp.Header, &resp.Body, nil, v.sv, v.limits)
 }
 
 // CallbackRequestValidator validates an HTTP request sent to an OpenAPI
@@ -755,7 +763,7 @@ func (v *CallbackRequestValidator) Validate(cbAddr CallbackAddress, req *http.Re
 	if err != nil {
 		return err
 	}
-	if err := validateBody(cbAddr.OperationAddress, cbAddr.String(), bodySpecs, req.Header, &req.Body, v.sv, v.limits); err != nil {
+	if err := validateBody(cbAddr.OperationAddress, cbAddr.String(), bodySpecs, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
 		return err
 	}
 	querySpecs, err := v.finder.FindCallbackParams(cbAddr, "query")
@@ -814,5 +822,5 @@ func (v *CallbackResponseValidator) Validate(cbAddr CallbackAddress, resp *http.
 	if err := validateResponseHeaders(addr.OperationAddress, addr.String(), respSpec.Headers, resp.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	return validateBody(addr.OperationAddress, addr.String(), respSpec.Content, resp.Header, &resp.Body, v.sv, v.limits)
+	return validateBody(addr.OperationAddress, addr.String(), respSpec.Content, resp.Header, &resp.Body, nil, v.sv, v.limits)
 }
