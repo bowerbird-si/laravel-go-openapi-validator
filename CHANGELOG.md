@@ -6,6 +6,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
 ### Added
 
-- The package scaffold.
+- Framework-free `openapivalidator` core package porting `league/openapi-psr7-validator` 0.24: YAML and JSON OpenAPI 3.0 and supported OpenAPI 3.1 loading, directory-confined local `$ref` resolution via `os.OpenRoot`, path and server matching, path/query/header/cookie parameter validation with OpenAPI styles and explode, `http` (`basic`/`bearer`) and `apiKey` security validation, JSON/form-urlencoded/multipart body validation, response and callback validators, `net/http` `ValidationMiddleware`, structured RFC 6901 pointer errors, and policy-bound document caching.
+- `laravelopenapivalidator` subpackage for Laravel for Go v0.3.0: environment-backed `Config`, `New()` package registration, `Middleware()` for buffered request and response validation, `FromBuilderDocument` and `FromAppRoutes` integration with `laravel-go-openapi-builder`, and `AssertResponse`/`AssertBuilderResponse` test helpers.
+- Shared PHP parity test suite (137 fixtures across 53 abilities), threat model (`design/threat-model.md`), package guide (`docs/`), and 11 native Go fuzz targets.
