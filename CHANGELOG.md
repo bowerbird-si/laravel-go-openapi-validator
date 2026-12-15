@@ -8,6 +8,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [0.1.1] - 2026-12-15
 
+### Added
+
+- Regression tests for fail-closed HTTP `digest`, `oauth2`/`openIdConnect` paired with anonymous `{}` OR branches, `nullable: true` with `enum`, impossible `format: date` calendar dates, and invalid `format: byte` base64 input.
+
 ### Changed
 
 - Reworded security and routing difference notes in `parity.toml`, `docs/migrating-from-php.md`, and `README.md` to use neutral language describing Go behaviour.

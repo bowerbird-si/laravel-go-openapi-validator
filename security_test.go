@@ -1361,3 +1361,221 @@ paths:
 		t.Fatalf("deeply nested flow YAML expected ErrLimitExceeded, got %v", err)
 	}
 }
+
+func TestSecurityFailClosedAndFormatEdgeCases(t *testing.T) {
+	t.Run("unsupported HTTP security scheme rejects every Authorization header", func(t *testing.T) {
+		spec := `
+openapi: "3.0.3"
+components:
+  securitySchemes:
+    digestAuth:
+      type: http
+      scheme: digest
+paths:
+  /protected:
+    get:
+      security:
+        - digestAuth: []
+      responses:
+        "200": { description: ok }
+`
+		if _, err := openapivalidator.NewBuilder().FromYAML(spec).ServerRequestValidator(); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+			t.Fatalf("compile-time digest scheme: expected ErrInvalidSchema, got %v", err)
+		}
+
+		manualDoc := &openapivalidator.Document{
+			OpenAPI: "3.0.3",
+			Servers: []openapivalidator.Server{{URL: "/"}},
+			Components: openapivalidator.Components{
+				SecuritySchemes: map[string]*openapivalidator.SecurityScheme{
+					"digestAuth": {Type: "http", Scheme: "digest"},
+				},
+			},
+			PathOrder: []string{"/protected"},
+			Paths: map[string]*openapivalidator.PathItem{
+				"/protected": {
+					Operations: map[string]*openapivalidator.Operation{
+						"get": {
+							Security: []openapivalidator.SecurityRequirement{{"digestAuth": {}}},
+						},
+					},
+				},
+			},
+		}
+		if _, err := openapivalidator.NewBuilder().FromDocument(manualDoc).ServerRequestValidator(); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+			t.Fatalf("FromDocument digest scheme: expected ErrInvalidSchema, got %v", err)
+		}
+
+		v := openapivalidator.NewServerRequestValidator(manualDoc, openapivalidator.DefaultLimits(), nil)
+		headers := []string{
+			"",
+			`Digest username="alice", realm="api", nonce="abc", uri="/protected", response="deadbeef"`,
+			"Bearer valid-token",
+			"Basic YWxpY2U6c2VjcmV0",
+			"Custom anything",
+		}
+		for _, auth := range headers {
+			req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			if _, err := v.Validate(req); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+				t.Fatalf("digest scheme with Authorization %q: expected ErrInvalidSchema, got %v", auth, err)
+			}
+		}
+	})
+
+	t.Run("unsupported oauth2 and openIdConnect fail closed even with anonymous OR branch", func(t *testing.T) {
+		for _, schemeType := range []string{"oauth2", "openIdConnect"} {
+			for _, anonFirst := range []bool{false, true} {
+				orderName := "unsupported-then-anon"
+				reqsYAML := "        - auth: []\n        - {}"
+				reqs := []openapivalidator.SecurityRequirement{{"auth": {}}, {}}
+				if anonFirst {
+					orderName = "anon-then-unsupported"
+					reqsYAML = "        - {}\n        - auth: []"
+					reqs = []openapivalidator.SecurityRequirement{{}, {"auth": {}}}
+				}
+
+				t.Run(schemeType+"/"+orderName, func(t *testing.T) {
+					spec := `
+openapi: "3.0.3"
+components:
+  securitySchemes:
+    auth:
+      type: ` + schemeType + `
+paths:
+  /maybe-public:
+    get:
+      security:
+` + reqsYAML + `
+      responses:
+        "200": { description: ok }
+`
+					if _, err := openapivalidator.NewBuilder().FromYAML(spec).ServerRequestValidator(); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+						t.Fatalf("compile-time %s (%s): expected ErrInvalidSchema, got %v", schemeType, orderName, err)
+					}
+
+					manualDoc := &openapivalidator.Document{
+						OpenAPI: "3.0.3",
+						Servers: []openapivalidator.Server{{URL: "/"}},
+						Components: openapivalidator.Components{
+							SecuritySchemes: map[string]*openapivalidator.SecurityScheme{
+								"auth": {Type: schemeType},
+							},
+						},
+						PathOrder: []string{"/maybe-public"},
+						Paths: map[string]*openapivalidator.PathItem{
+							"/maybe-public": {
+								Operations: map[string]*openapivalidator.Operation{
+									"get": {Security: reqs},
+								},
+							},
+						},
+					}
+					v := openapivalidator.NewServerRequestValidator(manualDoc, openapivalidator.DefaultLimits(), nil)
+					req := httptest.NewRequest(http.MethodGet, "/maybe-public", nil)
+					if _, err := v.Validate(req); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+						t.Fatalf("request-time %s (%s): expected ErrInvalidSchema, got %v", schemeType, orderName, err)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("nullable true with enum rejects null unless null is in enum", func(t *testing.T) {
+		spec := `
+openapi: "3.0.3"
+paths:
+  /status:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                without_null:
+                  type: string
+                  nullable: true
+                  enum: ["active", "paused"]
+                with_null:
+                  type: string
+                  nullable: true
+                  enum: ["active", "paused", null]
+      responses:
+        "200": { description: ok }
+`
+		v, err := openapivalidator.NewBuilder().FromYAML(spec).ServerRequestValidator()
+		if err != nil {
+			t.Fatalf("build validator: %v", err)
+		}
+
+		reqReject := httptest.NewRequest(http.MethodPost, "/status", strings.NewReader(`{"without_null": null}`))
+		reqReject.Header.Set("Content-Type", "application/json")
+		if _, err := v.Validate(reqReject); !errors.Is(err, openapivalidator.ErrKeywordMismatch) {
+			t.Fatalf("nullable enum without null: expected ErrKeywordMismatch, got %v", err)
+		} else {
+			var se *openapivalidator.SchemaError
+			if !errors.As(err, &se) || se.Keyword != "enum" {
+				t.Fatalf("nullable enum without null: expected enum keyword mismatch, got %v", err)
+			}
+		}
+
+		reqAccept := httptest.NewRequest(http.MethodPost, "/status", strings.NewReader(`{"without_null": "active", "with_null": null}`))
+		reqAccept.Header.Set("Content-Type", "application/json")
+		if _, err := v.Validate(reqAccept); err != nil {
+			t.Fatalf("nullable enum with null in enum: expected nil, got %v", err)
+		}
+	})
+
+	t.Run("format date rejects impossible calendar dates", func(t *testing.T) {
+		sv := openapivalidator.NewSchemaValidator(openapivalidator.ValidateAsRequest)
+		dateSchema := &openapivalidator.Schema{
+			HasType: true,
+			Types:   []string{"string"},
+			Format:  "date",
+		}
+		for _, bad := range []string{"2025-02-30", "2025-02-29", "2025-04-31", "2025-13-01"} {
+			err := sv.Validate(bad, dateSchema)
+			if !errors.Is(err, openapivalidator.ErrFormatMismatch) {
+				t.Fatalf("date %q: expected ErrFormatMismatch, got %v", bad, err)
+			}
+		}
+		for _, good := range []string{"2024-02-29", "2025-02-28"} {
+			if err := sv.Validate(good, dateSchema); err != nil {
+				t.Fatalf("date %q: expected nil, got %v", good, err)
+			}
+		}
+
+		dateTimeSchema := &openapivalidator.Schema{
+			HasType: true,
+			Types:   []string{"string"},
+			Format:  "date-time",
+		}
+		if err := sv.Validate("2025-02-30T12:00:00Z", dateTimeSchema); !errors.Is(err, openapivalidator.ErrFormatMismatch) {
+			t.Fatalf("date-time 2025-02-30T12:00:00Z: expected ErrFormatMismatch, got %v", err)
+		}
+	})
+
+	t.Run("format byte rejects invalid base64 without panicking", func(t *testing.T) {
+		sv := openapivalidator.NewSchemaValidator(openapivalidator.ValidateAsRequest)
+		byteSchema := &openapivalidator.Schema{
+			HasType: true,
+			Types:   []string{"string"},
+			Format:  "byte",
+		}
+		for _, bad := range []string{"!!!not-base64!!!", "not valid base64", "abc", "a=b=", "aGVsbG8=\n"} {
+			err := sv.Validate(bad, byteSchema)
+			if !errors.Is(err, openapivalidator.ErrFormatMismatch) {
+				t.Fatalf("byte %q: expected ErrFormatMismatch, got %v", bad, err)
+			}
+		}
+		for _, good := range []string{"", "aGVsbG8="} {
+			if err := sv.Validate(good, byteSchema); err != nil {
+				t.Fatalf("byte %q: expected nil, got %v", good, err)
+			}
+		}
+	})
+}
