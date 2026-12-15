@@ -1,0 +1,751 @@
+package openapivalidator_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	openapivalidator "github.com/bowerbird-si/laravel-go-openapi-validator"
+)
+
+const sampleYAMLSpec = `
+openapi: "3.0.3"
+info:
+  title: Synthetic Pet Store
+  version: "1.0.0"
+servers:
+  - url: https://api.example.test/v1
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    basicAuth:
+      type: http
+      scheme: basic
+    apiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    apiKeyQuery:
+      type: apiKey
+      in: query
+      name: api_key
+    apiKeyCookie:
+      type: apiKey
+      in: cookie
+      name: session_key
+  schemas:
+    Pet:
+      type: object
+      required:
+        - id
+        - name
+        - secret
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        name:
+          type: string
+          minLength: 2
+          maxLength: 50
+        secret:
+          type: string
+          writeOnly: true
+        tags:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+        email:
+          type: string
+          format: email
+          nullable: true
+paths:
+  /pets:
+    get:
+      security: []
+      parameters:
+        - name: limit
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: tags
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              type: string
+        - name: filter
+          in: query
+          style: deepObject
+          explode: true
+          schema:
+            type: object
+            properties:
+              minAge:
+                type: integer
+              active:
+                type: boolean
+        - name: X-Request-Trace
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: theme
+          in: cookie
+          required: false
+          schema:
+            type: string
+            enum: [light, dark]
+      responses:
+        "200":
+          description: OK
+          headers:
+            X-Total-Count:
+              required: true
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Pet"
+        "4XX":
+          description: Client error
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+        default:
+          description: Fallback
+          content:
+            text/plain:
+              schema:
+                type: string
+    post:
+      security:
+        - bearerAuth: []
+        - apiKeyHeader: []
+          apiKeyQuery: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Pet"
+      callbacks:
+        onPetCreated:
+          "{$request.body#/callbackUrl}":
+            post:
+              parameters:
+                - name: X-Hook-Id
+                  in: header
+                  required: true
+                  schema:
+                    type: string
+              requestBody:
+                content:
+                  application/json:
+                    schema:
+                      type: object
+                      required: [event]
+                      properties:
+                        event:
+                          type: string
+              responses:
+                "200":
+                  description: Ack
+                  content:
+                    application/json:
+                      schema:
+                        type: object
+                        required: [ok]
+                        properties:
+                          ok:
+                            type: boolean
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+  /pets/featured:
+    get:
+      security: []
+      responses:
+        "200":
+          description: Featured
+  /pets/{petId}:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+    get:
+      security:
+        - basicAuth: []
+      responses:
+        "200":
+          description: Single pet
+  /pets/by-labels/{labels}:
+    get:
+      security: []
+      parameters:
+        - name: labels
+          in: path
+          required: true
+          style: label
+          explode: false
+          schema:
+            type: array
+            items:
+              type: string
+      responses:
+        "200":
+          description: By labels
+  /pets/by-matrix/{ids}:
+    get:
+      security: []
+      parameters:
+        - name: ids
+          in: path
+          required: true
+          style: matrix
+          explode: true
+          schema:
+            type: array
+            items:
+              type: integer
+      responses:
+        "200":
+          description: By matrix
+  /pets/form:
+    post:
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [name, active]
+              properties:
+                name:
+                  type: string
+                count:
+                  type: integer
+                active:
+                  type: boolean
+                phones:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "204":
+          description: No Content
+  /pets/upload:
+    post:
+      security: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [meta, avatar]
+              properties:
+                meta:
+                  type: object
+                  required: [label]
+                  properties:
+                    label:
+                      type: string
+                avatar:
+                  type: string
+                  format: binary
+            encoding:
+              avatar:
+                contentType: image/png, image/jpeg
+                headers:
+                  X-Checksum:
+                    schema:
+                      type: string
+                      minLength: 4
+      responses:
+        "200":
+          description: Uploaded
+`
+
+func TestServerRequestValidationCoreFlows(t *testing.T) {
+	v, err := openapivalidator.NewBuilder().FromYAML(sampleYAMLSpec).ServerRequestValidator()
+	if err != nil {
+		t.Fatalf("build validator: %v", err)
+	}
+
+	// Valid GET /v1/pets with query, deepObject, header, cookie.
+	req := httptest.NewRequest(http.MethodGet, "https://api.example.test/v1/pets?limit=10&tags=a,b&filter[minAge]=3&filter[active]=true", nil)
+	req.Header.Set("X-Request-Trace", "550e8400-e29b-41d4-a716-446655440000")
+	req.Header.Set("Cookie", "theme=dark")
+	addr, err := v.Validate(req)
+	if err != nil {
+		t.Fatalf("expected valid GET /v1/pets, got: %v", err)
+	}
+	if addr.Path != "/pets" || addr.Method != "get" {
+		t.Fatalf("unexpected matched address: %+v", addr)
+	}
+
+	// Static path prioritization: /v1/pets/featured matches /pets/featured over /pets/{petId}.
+	reqFeatured := httptest.NewRequest(http.MethodGet, "/v1/pets/featured", nil)
+	addrFeatured, err := v.Validate(reqFeatured)
+	if err != nil {
+		t.Fatalf("expected valid /v1/pets/featured, got: %v", err)
+	}
+	if addrFeatured.Path != "/pets/featured" {
+		t.Fatalf("expected static path /pets/featured, got %s", addrFeatured.Path)
+	}
+
+	// Missing required query param.
+	reqMissing := httptest.NewRequest(http.MethodGet, "/v1/pets", nil)
+	reqMissing.Header.Set("X-Request-Trace", "550e8400-e29b-41d4-a716-446655440000")
+	_, err = v.Validate(reqMissing)
+	if !errors.Is(err, openapivalidator.ErrInvalidQueryArgs) {
+		t.Fatalf("expected ErrInvalidQueryArgs, got %v", err)
+	}
+
+	// Invalid header UUID format.
+	reqBadHeader := httptest.NewRequest(http.MethodGet, "/v1/pets?limit=5", nil)
+	reqBadHeader.Header.Set("X-Request-Trace", "not-a-uuid")
+	_, err = v.Validate(reqBadHeader)
+	if !errors.Is(err, openapivalidator.ErrInvalidHeaders) || !errors.Is(err, openapivalidator.ErrFormatMismatch) {
+		t.Fatalf("expected ErrInvalidHeaders wrapping ErrFormatMismatch, got %v", err)
+	}
+
+	// Invalid cookie enum value.
+	reqBadCookie := httptest.NewRequest(http.MethodGet, "/v1/pets?limit=5", nil)
+	reqBadCookie.Header.Set("X-Request-Trace", "550e8400-e29b-41d4-a716-446655440000")
+	reqBadCookie.Header.Set("Cookie", "theme=neon")
+	_, err = v.Validate(reqBadCookie)
+	if !errors.Is(err, openapivalidator.ErrInvalidCookies) || !errors.Is(err, openapivalidator.ErrKeywordMismatch) {
+		t.Fatalf("expected ErrInvalidCookies, got %v", err)
+	}
+
+	// POST with readOnly omitted (valid for request) + writeOnly present + Bearer security + body restoration.
+	bodyPayload := `{"name":"Milo","secret":"synthetic-secret","tags":["friendly","calm"],"email":null}`
+	reqPost := httptest.NewRequest(http.MethodPost, "/v1/pets", strings.NewReader(bodyPayload))
+	reqPost.Header.Set("Content-Type", "application/json; charset=utf-8")
+	reqPost.Header.Set("Authorization", "Bearer synthetic-token-123")
+	if _, err := v.Validate(reqPost); err != nil {
+		t.Fatalf("expected valid POST /v1/pets, got: %v", err)
+	}
+	restored, err := io.ReadAll(reqPost.Body)
+	if err != nil || string(restored) != bodyPayload {
+		t.Fatalf("expected request body to be restored, got %q (err=%v)", string(restored), err)
+	}
+
+	// AND security alternative: apiKeyHeader + apiKeyQuery.
+	reqPostAPIKey := httptest.NewRequest(http.MethodPost, "/v1/pets?api_key=synth-key", strings.NewReader(bodyPayload))
+	reqPostAPIKey.Header.Set("Content-Type", "application/json")
+	reqPostAPIKey.Header.Set("X-API-Key", "synth-header-key")
+	if _, err := v.Validate(reqPostAPIKey); err != nil {
+		t.Fatalf("expected valid AND security POST /v1/pets, got: %v", err)
+	}
+
+	// Missing second half of AND security fails with ErrInvalidSecurity.
+	reqPostHalfAuth := httptest.NewRequest(http.MethodPost, "/v1/pets", strings.NewReader(bodyPayload))
+	reqPostHalfAuth.Header.Set("Content-Type", "application/json")
+	reqPostHalfAuth.Header.Set("X-API-Key", "synth-header-key")
+	if _, err := v.Validate(reqPostHalfAuth); !errors.Is(err, openapivalidator.ErrInvalidSecurity) {
+		t.Fatalf("expected ErrInvalidSecurity, got %v", err)
+	}
+
+	// Path styles: label and matrix.
+	reqLabel := httptest.NewRequest(http.MethodGet, "/v1/pets/by-labels/.a,b,c", nil)
+	if _, err := v.Validate(reqLabel); err != nil {
+		t.Fatalf("expected valid label path param, got: %v", err)
+	}
+	reqBadLabel := httptest.NewRequest(http.MethodGet, "/v1/pets/by-labels/a,b", nil)
+	if _, err := v.Validate(reqBadLabel); !errors.Is(err, openapivalidator.ErrInvalidPath) {
+		t.Fatalf("expected ErrInvalidPath for missing label dot, got: %v", err)
+	}
+
+	reqMatrix := httptest.NewRequest(http.MethodGet, "/v1/pets/by-matrix/;ids=1;ids=2", nil)
+	if _, err := v.Validate(reqMatrix); err != nil {
+		t.Fatalf("expected valid matrix path param, got: %v", err)
+	}
+
+	// Unknown route returns ErrNoOperation (and ErrNoPath).
+	reqUnknown := httptest.NewRequest(http.MethodDelete, "/v1/unknown", nil)
+	_, err = v.Validate(reqUnknown)
+	if !errors.Is(err, openapivalidator.ErrNoOperation) || !errors.Is(err, openapivalidator.ErrNoPath) {
+		t.Fatalf("expected ErrNoOperation / ErrNoPath, got %v", err)
+	}
+}
+
+func TestFormAndMultipartValidation(t *testing.T) {
+	v, err := openapivalidator.NewBuilder().FromYAML(sampleYAMLSpec).ServerRequestValidator()
+	if err != nil {
+		t.Fatalf("build validator: %v", err)
+	}
+
+	// Form-urlencoded valid.
+	formBody := "name=Luna&count=3&active=true&phones%5B0%5D=111&phones%5B%5D=222"
+	reqForm := httptest.NewRequest(http.MethodPost, "/v1/pets/form", strings.NewReader(formBody))
+	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	if _, err := v.Validate(reqForm); err != nil {
+		t.Fatalf("expected valid form body, got: %v", err)
+	}
+
+	// Form-urlencoded invalid integer (hex rejected like PHP).
+	badForm := httptest.NewRequest(http.MethodPost, "/v1/pets/form", strings.NewReader("name=Luna&count=0x10&active=true"))
+	badForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := v.Validate(badForm); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("expected ErrInvalidBody for hex int, got: %v", err)
+	}
+
+	// Multipart valid with JSON part + binary part + encoding contentType + encoding header.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	hMeta := make(textproto.MIMEHeader)
+	hMeta.Set("Content-Disposition", `form-data; name="meta"`)
+	hMeta.Set("Content-Type", "application/json")
+	pw, _ := mw.CreatePart(hMeta)
+	_, _ = pw.Write([]byte(`{"label":"portrait"}`))
+
+	hAvatar := make(textproto.MIMEHeader)
+	hAvatar.Set("Content-Disposition", `form-data; name="avatar"; filename="pet.png"`)
+	hAvatar.Set("Content-Type", "image/png")
+	hAvatar.Set("X-Checksum", "abcd1234")
+	pw2, _ := mw.CreatePart(hAvatar)
+	_, _ = pw2.Write([]byte("PNGDATA"))
+	_ = mw.Close()
+
+	reqMP := httptest.NewRequest(http.MethodPost, "/v1/pets/upload", bytes.NewReader(buf.Bytes()))
+	reqMP.Header.Set("Content-Type", mw.FormDataContentType())
+	if _, err := v.Validate(reqMP); err != nil {
+		t.Fatalf("expected valid multipart body, got: %v", err)
+	}
+
+	// Multipart invalid part Content-Type (text/plain instead of image/png or image/jpeg).
+	var badBuf bytes.Buffer
+	mw2 := multipart.NewWriter(&badBuf)
+	p1, _ := mw2.CreatePart(hMeta)
+	_, _ = p1.Write([]byte(`{"label":"portrait"}`))
+	hBadAvatar := make(textproto.MIMEHeader)
+	hBadAvatar.Set("Content-Disposition", `form-data; name="avatar"`)
+	hBadAvatar.Set("Content-Type", "text/plain")
+	hBadAvatar.Set("X-Checksum", "abcd1234")
+	p2, _ := mw2.CreatePart(hBadAvatar)
+	_, _ = p2.Write([]byte("not-an-image"))
+	_ = mw2.Close()
+
+	reqBadMP := httptest.NewRequest(http.MethodPost, "/v1/pets/upload", bytes.NewReader(badBuf.Bytes()))
+	reqBadMP.Header.Set("Content-Type", mw2.FormDataContentType())
+	if _, err := v.Validate(reqBadMP); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("expected ErrInvalidBody for bad multipart contentType, got: %v", err)
+	}
+}
+
+func TestResponseAndCallbackValidationAndBreadcrumbs(t *testing.T) {
+	builder := openapivalidator.NewBuilder().FromYAML(sampleYAMLSpec)
+	respVal, err := builder.ResponseValidator()
+	if err != nil {
+		t.Fatalf("build response validator: %v", err)
+	}
+
+	op := openapivalidator.NewOperationAddress("/pets", "get")
+
+	// Valid 200 response (writeOnly "secret" omitted in response, readOnly "id" present).
+	respOK := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":  []string{"application/json"},
+			"X-Total-Count": []string{"1"},
+		},
+		Body: io.NopCloser(strings.NewReader(`[{"id":1,"name":"Milo","tags":["a","b"]}]`)),
+	}
+	if err := respVal.Validate(op, respOK); err != nil {
+		t.Fatalf("expected valid 200 response, got: %v", err)
+	}
+
+	// Nested schema mismatch reports exact JSON Pointer and arrow path.
+	respBadItem := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":  []string{"application/json"},
+			"X-Total-Count": []string{"1"},
+		},
+		Body: io.NopCloser(strings.NewReader(`[{"id":1,"name":"Milo","email":"not-an-email"}]`)),
+	}
+	err = respVal.Validate(op, respBadItem)
+	if !errors.Is(err, openapivalidator.ErrInvalidBody) || !errors.Is(err, openapivalidator.ErrFormatMismatch) {
+		t.Fatalf("expected ErrInvalidBody/ErrFormatMismatch, got: %v", err)
+	}
+	var ve *openapivalidator.ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected *ValidationError, got %T", err)
+	}
+	if got := ve.Pointer(); got != "/0/email" {
+		t.Fatalf("expected pointer /0/email, got %q", got)
+	}
+	if !strings.Contains(ve.VerboseMessage(), "0->email") {
+		t.Fatalf("expected verbose message to contain 0->email, got %q", ve.VerboseMessage())
+	}
+
+	// Range status code (4XX -> 422) and default status code (503).
+	resp422 := &http.Response{
+		StatusCode: http.StatusUnprocessableEntity,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"error":"bad input"}`)),
+	}
+	if err := respVal.Validate(op, resp422); err != nil {
+		t.Fatalf("expected 4XX match for 422, got: %v", err)
+	}
+	resp503 := &http.Response{
+		StatusCode: http.StatusServiceUnavailable,
+		Header:     http.Header{"Content-Type": []string{"text/plain"}},
+		Body:       io.NopCloser(strings.NewReader("unavailable")),
+	}
+	if err := respVal.Validate(op, resp503); err != nil {
+		t.Fatalf("expected default match for 503, got: %v", err)
+	}
+
+	// Callback request & response validation.
+	cbReqVal, err := builder.CallbackRequestValidator()
+	if err != nil {
+		t.Fatalf("callback req validator: %v", err)
+	}
+	cbRespVal, err := builder.CallbackResponseValidator()
+	if err != nil {
+		t.Fatalf("callback resp validator: %v", err)
+	}
+	cbAddr := openapivalidator.NewCallbackAddress("/pets", "post", "onPetCreated", "post")
+	cbReq := httptest.NewRequest(http.MethodPost, "https://hook.example.test/cb", strings.NewReader(`{"event":"created"}`))
+	cbReq.Header.Set("Content-Type", "application/json")
+	cbReq.Header.Set("X-Hook-Id", "hook-1")
+	if err := cbReqVal.Validate(cbAddr, cbReq); err != nil {
+		t.Fatalf("expected valid callback request, got: %v", err)
+	}
+	cbResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+	}
+	if err := cbRespVal.Validate(cbAddr, cbResp); err != nil {
+		t.Fatalf("expected valid callback response, got: %v", err)
+	}
+}
+
+func TestOpenAPI31AndSchemaKeywordsAndFormats(t *testing.T) {
+	spec := `
+openapi: "3.1.0"
+info:
+  title: OAS 3.1 Test
+  version: "1.0.0"
+paths:
+  /items:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, score, website, payload]
+              additionalProperties: false
+              properties:
+                kind:
+                  const: "widget"
+                score:
+                  type: number
+                  exclusiveMinimum: 0
+                  exclusiveMaximum: 100
+                  multipleOf: 0.5
+                website:
+                  type: ["string", "null"]
+                  format: uri
+                payload:
+                  type: string
+                  format: byte
+                custom:
+                  type: string
+                  format: sku
+                choice:
+                  oneOf:
+                    - type: integer
+                    - type: string
+      responses:
+        "200":
+          description: OK
+`
+	v, err := openapivalidator.NewBuilder().
+		FromYAML(spec).
+		WithFormat("string", "sku", func(val any) bool {
+			s, ok := val.(string)
+			return ok && strings.HasPrefix(s, "SKU-")
+		}).
+		ServerRequestValidator()
+	if err != nil {
+		t.Fatalf("build OAS 3.1 validator: %v", err)
+	}
+
+	okReq := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{
+		"kind": "widget",
+		"score": 12.5,
+		"website": null,
+		"payload": "U3dhZ2dlciByb2Nrcw==",
+		"custom": "SKU-001",
+		"choice": 7
+	}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	if _, err := v.Validate(okReq); err != nil {
+		t.Fatalf("expected valid OAS 3.1 request, got: %v", err)
+	}
+
+	// Custom format failure.
+	badSKU := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{
+		"kind": "widget",
+		"score": 12.5,
+		"website": "https://example.test/p",
+		"payload": "U3dhZ2dlciByb2Nrcw==",
+		"custom": "BAD-001"
+	}`))
+	badSKU.Header.Set("Content-Type", "application/json")
+	if _, err := v.Validate(badSKU); !errors.Is(err, openapivalidator.ErrFormatMismatch) {
+		t.Fatalf("expected ErrFormatMismatch for bad sku, got: %v", err)
+	}
+
+	// exclusiveMinimum boundary (0 must fail when exclusiveMinimum: 0).
+	badMin := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{
+		"kind": "widget",
+		"score": 0,
+		"website": "https://example.test/p",
+		"payload": "U3dhZ2dlciByb2Nrcw=="
+	}`))
+	badMin.Header.Set("Content-Type", "application/json")
+	if _, err := v.Validate(badMin); !errors.Is(err, openapivalidator.ErrKeywordMismatch) {
+		t.Fatalf("expected ErrKeywordMismatch for exclusiveMinimum, got: %v", err)
+	}
+}
+
+func TestLocalFileRefAndCacheAndMiddleware(t *testing.T) {
+	dir := t.TempDir()
+	refFile := filepath.Join(dir, "schemas.yaml")
+	mainFile := filepath.Join(dir, "api.yaml")
+
+	if err := os.WriteFile(refFile, []byte(`
+Item:
+  type: object
+  required: [title]
+  properties:
+    title:
+      type: string
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(mainFile, []byte(`
+openapi: "3.0.3"
+info:
+  title: File Ref API
+  version: "1.0.0"
+paths:
+  /items:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "./schemas.yaml#/Item"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "./schemas.yaml#/Item"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := openapivalidator.NewMemoryCache()
+	mw, err := openapivalidator.NewBuilder().
+		FromYAMLFile(mainFile).
+		WithCache(cache, time.Minute).
+		OverrideCacheKey("file-ref-api").
+		Middleware()
+	if err != nil {
+		t.Fatalf("build middleware: %v", err)
+	}
+
+	if _, hit := cache.Get("file-ref-api"); !hit {
+		t.Fatal("expected cache hit after building middleware")
+	}
+
+	handler := mw.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+
+	// Valid request & response.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"title":"Book"}`))
+	req.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Invalid request returns 400.
+	recBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", recBad.Code)
+	}
+
+	// Invalid response returns 500.
+	badRespHandler := mw.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"wrong":123}`))
+	}))
+	recBadResp := httptest.NewRecorder()
+	reqOK2 := httptest.NewRequest(http.MethodPost, "/items", strings.NewReader(`{"title":"Book"}`))
+	reqOK2.Header.Set("Content-Type", "application/json")
+	badRespHandler.ServeHTTP(recBadResp, reqOK2)
+	if recBadResp.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for invalid response, got %d", recBadResp.Code)
+	}
+}

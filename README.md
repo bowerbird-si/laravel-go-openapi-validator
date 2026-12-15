@@ -66,10 +66,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-openapi-validator/blo
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 0 PHP fixtures (counted by `kit readme`)
+15 tests · 0 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-openapi-validator`](https://github.com/bowerbird-si/laravel-rust-openapi-validator): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing
