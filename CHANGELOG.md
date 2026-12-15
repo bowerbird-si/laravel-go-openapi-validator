@@ -6,6 +6,10 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- Reworded security and routing difference notes in `parity.toml`, `docs/migrating-from-php.md`, and `README.md` to use neutral language describing Go behaviour.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
