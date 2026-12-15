@@ -3,6 +3,7 @@ package laravelopenapivalidator_test
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -279,6 +280,20 @@ paths:
       responses:
         "204":
           description: No Content
+  /api/reset:
+    post:
+      responses:
+        "205":
+          description: Reset Content
+  /api/abort404:
+    get:
+      responses:
+        "404":
+          description: Not Found
+          content:
+            application/json:
+              schema:
+                type: object
   /api/snapshot:
     get:
       responses:
@@ -322,11 +337,14 @@ paths:
 					api.Delete("/nocontent", func(*web.Request) *web.Response {
 						return web.NoContent()
 					})
+					api.Post("/reset", func(*web.Request) *web.Response {
+						return &web.Response{Status: http.StatusResetContent}
+					})
+					api.Get("/abort404", func(*web.Request) *web.Response {
+						return web.Abort(http.StatusNotFound)
+					})
 					api.Get("/snapshot", func(*web.Request) *web.Response {
-						return web.JSON(map[string]any{"ok": true}).Then(func(_ *web.Request, res *web.Response) error {
-							// If a deferred hook ran after validation, it would mutate the response.
-							return nil
-						})
+						return web.JSON(map[string]any{"ok": true})
 					})
 				})
 			},
@@ -338,9 +356,47 @@ paths:
 	client.Get("/api/file").AssertStatus(http.StatusInternalServerError)
 	client.Get("/api/download").AssertStatus(http.StatusInternalServerError)
 
-	// Genuine bodiless 204 No Content response passes cleanly.
+	// Genuine bodiless 204 No Content and 205 Reset Content pass cleanly.
 	client.Delete("/api/nocontent").AssertNoContent()
+	client.Post("/api/reset", nil).AssertStatus(http.StatusResetContent)
+
+	// Documented 404 rendered via web.Abort(404) validates against the 404 spec
+	// instead of turning into a 500.
+	client.WithHeader("Accept", "application/json").Get("/api/abort404").AssertNotFound()
 
 	// Buffered JSON response passes cleanly.
 	client.Get("/api/snapshot").AssertOK().AssertSee(`"ok":true`)
+
+	// Direct middleware-boundary test proving the returned *web.Response is a
+	// fresh snapshot isolated from both mutating Then hooks and caller mutations
+	// to the original response buffer.
+	svc, err := laravelopenapivalidator.NewService(laravelopenapivalidator.Config{
+		SpecPath:          specPath,
+		ValidateRequests:  true,
+		ValidateResponses: true,
+		Limits:            openapivalidator.DefaultLimits(),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	mw := laravelopenapivalidator.Middleware(laravelopenapivalidator.WithService(svc))
+	var origRes *web.Response
+	httpReq := httptest.NewRequest(http.MethodGet, "/api/snapshot", nil)
+	webReq := &web.Request{Request: httpReq}
+	gotRes := mw.Handle(webReq, func(*web.Request) *web.Response {
+		origRes = web.JSON(map[string]any{"ok": true}).Then(func(_ *web.Request, res *web.Response) error {
+			res.Status = http.StatusTeapot
+			res.Body = []byte(`{"tampered":true}`)
+			return nil
+		})
+		return origRes
+	})
+	if gotRes == origRes {
+		t.Fatal("middleware must return a materialized snapshot, not the original *web.Response pointer")
+	}
+	// Mutating the original response's body slice must not affect the snapshot.
+	origRes.Body[0] = 'X'
+	if string(gotRes.Body) != `{"ok":true}` {
+		t.Fatalf("snapshot body mutated after return: %q", string(gotRes.Body))
+	}
 }

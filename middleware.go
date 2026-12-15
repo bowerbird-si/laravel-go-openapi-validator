@@ -90,11 +90,11 @@ func (m *ValidationMiddleware) Handler(next http.Handler) http.Handler {
 		} else if m.validateResponses && m.responseValidator != nil {
 			matches := NewPathFinder(m.responseValidator.Document(), r.URL.String(), r.Method).searchDetailed()
 			if len(matches) == 0 {
-				m.onError(w, r, wrapRequestMiddlewareError(OperationAddress{Path: r.URL.Path, Method: r.Method}, &ValidationError{
+				m.onError(w, r, wrapRequestMiddlewareError(OperationAddress{Method: r.Method}, &ValidationError{
 					Sentinel: ErrNoOperation,
 					Part:     PartRouting,
-					Address:  NewOperationAddress(r.URL.Path, r.Method),
-					Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s,%s]", r.URL.Path, r.Method),
+					Address:  NewOperationAddress("", r.Method),
+					Message:  fmt.Sprintf("OpenAPI spec contains no matching operation for method %s", r.Method),
 				}))
 				return
 			}

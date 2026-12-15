@@ -1207,6 +1207,76 @@ paths:
 	if _, err := v31.Validate(reqValid); err != nil {
 		t.Fatalf("expected 'abcdef' to pass conjunctive $ref+sibling, got %v", err)
 	}
+
+	// OpenAPI 3.1 union type [object, string] with additionalProperties: false
+	// accepts valid strings while still rejecting objects with unexpected keys.
+	unionSchema, err := openapivalidator.ParseSchemaFromJSON([]byte(`{"type":["object","string"],"additionalProperties":false,"properties":{"a":{"type":"integer"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sv.Validate("hello", unionSchema); err != nil {
+		t.Fatalf("string value against type:[object,string] + additionalProperties:false should pass, got %v", err)
+	}
+	if err := sv.Validate(map[string]any{"a": 1}, unionSchema); err != nil {
+		t.Fatalf("valid object against type:[object,string] should pass, got %v", err)
+	}
+	if err := sv.Validate(map[string]any{"extra": 1}, unionSchema); !errors.Is(err, openapivalidator.ErrKeywordMismatch) {
+		t.Fatalf("object with extra key against type:[object,string] + additionalProperties:false should fail, got %v", err)
+	}
+
+	// Form-urlencoded body referencing an object schema alongside a description
+	// sibling (and alongside a validation sibling) decodes and validates properly.
+	formRefSpec := `
+openapi: "3.1.0"
+components:
+  schemas:
+    FormInput:
+      type: object
+      required: [name, count]
+      properties:
+        name: { type: string }
+        count: { type: integer }
+paths:
+  /form-desc:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/FormInput"
+              description: "Annotation sibling on form body ref"
+      responses: { "200": { description: ok } }
+  /form-constraint:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/FormInput"
+              maxProperties: 2
+      responses: { "200": { description: ok } }
+`
+	vFormRef, err := openapivalidator.NewBuilder().FromYAML(formRefSpec).ServerRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqFormDesc := httptest.NewRequest(http.MethodPost, "/form-desc", strings.NewReader("name=Ada&count=3"))
+	reqFormDesc.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := vFormRef.Validate(reqFormDesc); err != nil {
+		t.Fatalf("form-urlencoded with $ref + description sibling failed: %v", err)
+	}
+	reqFormConst := httptest.NewRequest(http.MethodPost, "/form-constraint", strings.NewReader("name=Ada&count=3"))
+	reqFormConst.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := vFormRef.Validate(reqFormConst); err != nil {
+		t.Fatalf("form-urlencoded with $ref + maxProperties sibling failed: %v", err)
+	}
+	reqFormTooMany := httptest.NewRequest(http.MethodPost, "/form-constraint", strings.NewReader("name=Ada&count=3&extra=1"))
+	reqFormTooMany.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := vFormRef.Validate(reqFormTooMany); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("form-urlencoded exceeding sibling maxProperties=2 expected ErrInvalidBody, got %v", err)
+	}
 }
 
 func TestLabelExplodeAndRepeatedQueryExplodeAndDiscriminatorNoOp(t *testing.T) {

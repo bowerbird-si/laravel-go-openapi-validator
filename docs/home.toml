@@ -24,7 +24,7 @@ text = "AssertResponse and AssertBuilderResponse validate webtest.Response value
 
 [[feature]]
 title = "Verified against 137 PHP fixtures"
-text = "Achieves full parity with league/openapi-psr7-validator 0.24 across 51 documented abilities, backed by 11 native Go fuzz targets."
+text = "Achieves full parity with league/openapi-psr7-validator 0.24 across 53 documented abilities, backed by 11 native Go fuzz targets."
 
 [[example]]
 title = "Validate an HTTP request"

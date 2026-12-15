@@ -168,8 +168,7 @@ func (f *PathFinder) searchForCandidates() []OperationAddress {
 		if pi == nil {
 			continue
 		}
-		pat, err := buildMatchPattern(specPath, false)
-		if err != nil || !pat.MatchString(f.path) {
+		if !matchPathSegments(specPath, f.path, false) {
 			continue
 		}
 		if _, ok := pi.Operations[f.method]; ok {

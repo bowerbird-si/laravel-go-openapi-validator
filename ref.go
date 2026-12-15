@@ -220,7 +220,7 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		doc.Info.Version = getString(m, "version")
 	}
 
-	if v, ok := root.get("servers"); ok && v != nil {
+	if v, ok := root.get("servers"); ok {
 		servers, err := l.parseServers(v)
 		if err != nil {
 			return nil, err
@@ -232,7 +232,7 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		doc.Servers = []Server{{URL: "/"}}
 	}
 
-	if v, ok := root.get("security"); ok && v != nil {
+	if v, ok := root.get("security"); ok {
 		sec, err := l.parseSecurityRequirements(v)
 		if err != nil {
 			return nil, err
@@ -240,12 +240,12 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		doc.Security = sec
 	}
 
-	if v, ok := root.get("components"); ok && v != nil {
+	if v, ok := root.get("components"); ok {
 		comp, ok := v.(*orderedMap)
 		if !ok {
 			return nil, newInvalidSchemaError("components must be an object", nil)
 		}
-		if ssRaw, ok := comp.get("securitySchemes"); ok && ssRaw != nil {
+		if ssRaw, ok := comp.get("securitySchemes"); ok {
 			ssMap, ok := ssRaw.(*orderedMap)
 			if !ok {
 				return nil, newInvalidSchemaError("components.securitySchemes must be an object", nil)
@@ -262,7 +262,7 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 				doc.Components.SecuritySchemes[name] = ss
 			}
 		}
-		if schRaw, ok := comp.get("schemas"); ok && schRaw != nil {
+		if schRaw, ok := comp.get("schemas"); ok {
 			schMap, ok := schRaw.(*orderedMap)
 			if !ok {
 				return nil, newInvalidSchemaError("components.schemas must be an object", nil)
@@ -278,7 +278,7 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		}
 	}
 
-	if v, ok := root.get("paths"); ok && v != nil {
+	if v, ok := root.get("paths"); ok {
 		pathsMap, ok := v.(*orderedMap)
 		if !ok {
 			return nil, newInvalidSchemaError("paths must be an object", nil)
@@ -660,14 +660,14 @@ func (l *docLoader) parsePathItem(v any, curFile string, stack map[string]bool, 
 		Description: getString(m, "description"),
 		Operations:  make(map[string]*Operation),
 	}
-	if sRaw, ok := m.get("servers"); ok && sRaw != nil {
+	if sRaw, ok := m.get("servers"); ok {
 		servers, err := l.parseServers(sRaw)
 		if err != nil {
 			return nil, err
 		}
 		pi.Servers = servers
 	}
-	if pRaw, ok := m.get("parameters"); ok && pRaw != nil {
+	if pRaw, ok := m.get("parameters"); ok {
 		params, err := l.parseParameters(pRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
@@ -702,28 +702,28 @@ func (l *docLoader) parseOperation(v any, curFile string, stack map[string]bool,
 		Responses:   make(map[string]*Response),
 		Callbacks:   make(map[string]*Callback),
 	}
-	if sRaw, ok := m.get("servers"); ok && sRaw != nil {
+	if sRaw, ok := m.get("servers"); ok {
 		servers, err := l.parseServers(sRaw)
 		if err != nil {
 			return nil, err
 		}
 		op.Servers = servers
 	}
-	if pRaw, ok := m.get("parameters"); ok && pRaw != nil {
+	if pRaw, ok := m.get("parameters"); ok {
 		params, err := l.parseParameters(pRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		op.Parameters = params
 	}
-	if rbRaw, ok := m.get("requestBody"); ok && rbRaw != nil {
+	if rbRaw, ok := m.get("requestBody"); ok {
 		rb, err := l.parseRequestBody(rbRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		op.RequestBody = rb
 	}
-	if respRaw, ok := m.get("responses"); ok && respRaw != nil {
+	if respRaw, ok := m.get("responses"); ok {
 		respMap, ok := respRaw.(*orderedMap)
 		if !ok {
 			return nil, newInvalidSchemaError("responses must be an object", nil)
@@ -736,7 +736,7 @@ func (l *docLoader) parseOperation(v any, curFile string, stack map[string]bool,
 			op.Responses[code] = resp
 		}
 	}
-	if cbRaw, ok := m.get("callbacks"); ok && cbRaw != nil {
+	if cbRaw, ok := m.get("callbacks"); ok {
 		cbMap, ok := cbRaw.(*orderedMap)
 		if !ok {
 			return nil, newInvalidSchemaError("callbacks must be an object", nil)
@@ -749,7 +749,7 @@ func (l *docLoader) parseOperation(v any, curFile string, stack map[string]bool,
 			op.Callbacks[cbName] = cb
 		}
 	}
-	if secRaw, ok := m.get("security"); ok && secRaw != nil {
+	if secRaw, ok := m.get("security"); ok {
 		sec, err := l.parseSecurityRequirements(secRaw)
 		if err != nil {
 			return nil, err
@@ -830,6 +830,11 @@ func (l *docLoader) parseParameter(v any, curFile string, stack map[string]bool,
 		Style:           getString(m, "style"),
 		Explode:         explode,
 		Content:         make(map[string]*MediaType),
+	}
+	switch p.In {
+	case "path", "query", "header", "cookie":
+	default:
+		return nil, newInvalidSchemaError(fmt.Sprintf("unsupported parameter location %q (supported: path, query, header, cookie)", p.In), nil)
 	}
 	// Apply OpenAPI 3.0 default style and explode matching cebe/php-openapi.
 	if p.Style == "" {
@@ -1144,11 +1149,64 @@ func (l *docLoader) parseSchema(v any, curFile string, memoKey string, stack map
 }
 
 // combineRefAndSibling builds a conjunctive schema evaluating both the $ref
-// target and sibling keywords.
+// target and sibling keywords. When siblings carry only annotation metadata
+// (such as description/title/examples without validation keywords), target is
+// preserved directly so callers inspecting object/array types still see them.
 func combineRefAndSibling(target, sibling *Schema) *Schema {
+	if !schemaHasValidationKeywords(sibling) {
+		if !sibling.ReadOnly && !sibling.WriteOnly {
+			return target
+		}
+		cp := *target
+		if sibling.ReadOnly {
+			cp.ReadOnly = true
+		}
+		if sibling.WriteOnly {
+			cp.WriteOnly = true
+		}
+		return &cp
+	}
 	return &Schema{
 		AllOf: []*Schema{target, sibling},
 	}
+}
+
+func schemaHasValidationKeywords(s *Schema) bool {
+	if s == nil {
+		return false
+	}
+	return s.BooleanSchema != nil ||
+		s.HasType ||
+		s.Format != "" ||
+		s.Nullable != nil ||
+		s.MultipleOf != nil ||
+		s.Maximum != nil ||
+		s.ExclusiveMaximum != nil ||
+		s.ExclusiveMaximumNum != nil ||
+		s.Minimum != nil ||
+		s.ExclusiveMinimum != nil ||
+		s.ExclusiveMinimumNum != nil ||
+		s.MaxLength != nil ||
+		s.MinLength != nil ||
+		s.Pattern != nil ||
+		s.MaxItems != nil ||
+		s.MinItems != nil ||
+		s.UniqueItems != nil ||
+		s.MaxProperties != nil ||
+		s.MinProperties != nil ||
+		s.HasRequired ||
+		s.HasEnum ||
+		s.HasConst ||
+		s.Items != nil ||
+		len(s.PrefixItems) > 0 ||
+		len(s.Properties) > 0 ||
+		len(s.PatternProperties) > 0 ||
+		s.AdditionalProperties != nil ||
+		s.AdditionalPropertiesRef != nil ||
+		len(s.AllOf) > 0 ||
+		len(s.OneOf) > 0 ||
+		len(s.AnyOf) > 0 ||
+		s.Not != nil
 }
 
 func (l *docLoader) populateSchemaFields(s *Schema, m *orderedMap, curFile string, stack map[string]bool, depth int) error {
@@ -1479,7 +1537,7 @@ func getStrictBool(m *orderedMap, key string) (bool, error) {
 
 func getStrictBoolPtr(m *orderedMap, key string) (*bool, error) {
 	v, ok := m.get(key)
-	if !ok || v == nil {
+	if !ok {
 		return nil, nil
 	}
 	b, ok := v.(bool)

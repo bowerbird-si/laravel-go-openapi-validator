@@ -253,6 +253,9 @@ func (b *ValidatorBuilder) Document() (*Document, error) {
 		if b.doc == nil {
 			return nil, newInvalidSchemaError("OpenAPI document is nil", nil)
 		}
+		if err := validateDocumentSecurityRequirements(b.doc); err != nil {
+			return nil, err
+		}
 		return b.doc, nil
 	}
 	if (b.kind == sourceYAML || b.kind == sourceJSON) && int64(len(b.raw)) > b.limits.MaxDocumentBytes {
@@ -494,7 +497,6 @@ func (v *ServerRequestValidator) Validate(req *http.Request) (OperationAddress, 
 	}
 	rawURI := req.URL.String()
 	method := strings.ToLower(req.Method)
-	path := req.URL.Path
 
 	finder := NewPathFinder(v.doc, rawURI, method)
 	matches := finder.searchDetailed()
@@ -502,8 +504,8 @@ func (v *ServerRequestValidator) Validate(req *http.Request) (OperationAddress, 
 		return OperationAddress{}, &ValidationError{
 			Sentinel: ErrNoOperation,
 			Part:     PartRouting,
-			Address:  NewOperationAddress(path, method),
-			Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s,%s]", path, method),
+			Address:  NewOperationAddress("", method),
+			Message:  fmt.Sprintf("OpenAPI spec contains no matching operation for method %s", method),
 		}
 	}
 
@@ -591,7 +593,7 @@ func (v *ServerRequestValidator) validateOperation(addr OperationAddress, server
 		return err
 	}
 	if reqBodySpec != nil {
-		if err := validateBody(addr, addr.String(), reqBodySpec.Content, reqBodySpec.Required, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
+		if err := validateBody(addr, addr.String(), reqBodySpec.Content, reqBodySpec.Required, reqBodySpec.Required, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
 			return err
 		}
 	}
@@ -651,7 +653,6 @@ func (v *RequestValidator) Validate(req *http.Request) (OperationAddress, error)
 	}
 	rawURI := req.URL.String()
 	method := strings.ToLower(req.Method)
-	path := req.URL.Path
 
 	finder := NewPathFinder(v.inner.doc, rawURI, method)
 	matches := finder.searchDetailed()
@@ -660,15 +661,15 @@ func (v *RequestValidator) Validate(req *http.Request) (OperationAddress, error)
 			return OperationAddress{}, &ValidationError{
 				Sentinel: ErrNoOperation,
 				Part:     PartRouting,
-				Address:  NewOperationAddress(path, method),
-				Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s,%s]", path, method),
+				Address:  NewOperationAddress("", method),
+				Message:  fmt.Sprintf("OpenAPI spec contains no matching operation for method %s", method),
 			}
 		}
 		return OperationAddress{}, &ValidationError{
 			Sentinel: ErrNoPath,
 			Part:     PartRouting,
-			Address:  NewOperationAddress(path, method),
-			Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s]", path),
+			Address:  NewOperationAddress("", method),
+			Message:  "OpenAPI spec contains no matching path",
 		}
 	}
 
@@ -766,7 +767,7 @@ func (v *ResponseValidator) Validate(opAddr OperationAddress, resp *http.Respons
 	if err := validateResponseHeaders(respAddr.OperationAddress, respAddr.String(), respSpec.Headers, resp.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	return validateBody(respAddr.OperationAddress, respAddr.String(), respSpec.Content, true, resp.Header, &resp.Body, nil, v.sv, v.limits)
+	return validateBody(respAddr.OperationAddress, respAddr.String(), respSpec.Content, true, false, resp.Header, &resp.Body, nil, v.sv, v.limits)
 }
 
 // CallbackRequestValidator validates an HTTP request sent to an OpenAPI
@@ -829,7 +830,7 @@ func (v *CallbackRequestValidator) Validate(cbAddr CallbackAddress, req *http.Re
 		return err
 	}
 	if reqBodySpec != nil {
-		if err := validateBody(cbAddr.OperationAddress, cbAddr.String(), reqBodySpec.Content, reqBodySpec.Required, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
+		if err := validateBody(cbAddr.OperationAddress, cbAddr.String(), reqBodySpec.Content, reqBodySpec.Required, reqBodySpec.Required, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
 			return err
 		}
 	}
@@ -889,5 +890,5 @@ func (v *CallbackResponseValidator) Validate(cbAddr CallbackAddress, resp *http.
 	if err := validateResponseHeaders(addr.OperationAddress, addr.String(), respSpec.Headers, resp.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	return validateBody(addr.OperationAddress, addr.String(), respSpec.Content, true, resp.Header, &resp.Body, nil, v.sv, v.limits)
+	return validateBody(addr.OperationAddress, addr.String(), respSpec.Content, true, false, resp.Header, &resp.Body, nil, v.sv, v.limits)
 }

@@ -115,13 +115,13 @@ func Middleware(opts ...MiddlewareOption) web.Middleware {
 				return errHandler(r, &openapivalidator.ValidationError{
 					Sentinel: openapivalidator.ErrInvalidRequestMessage,
 					Part:     openapivalidator.PartRequest,
-					Address:  openapivalidator.NewOperationAddress(r.URL.Path, r.Method),
+					Address:  openapivalidator.NewOperationAddress("", r.Method),
 					Message:  "Request message failed validation",
 					Cause: &openapivalidator.ValidationError{
 						Sentinel: openapivalidator.ErrNoOperation,
 						Part:     openapivalidator.PartRouting,
-						Address:  openapivalidator.NewOperationAddress(r.URL.Path, r.Method),
-						Message:  fmt.Sprintf("OpenAPI spec contains no such operation [%s,%s]", r.URL.Path, r.Method),
+						Address:  openapivalidator.NewOperationAddress("", r.Method),
+						Message:  fmt.Sprintf("OpenAPI spec contains no matching operation for method %s", r.Method),
 					},
 				})
 			}
@@ -148,7 +148,11 @@ func Middleware(opts ...MiddlewareOption) web.Middleware {
 			return res
 		}
 
-		if res.Cause() != nil {
+		// An unrendered framework error has Cause() != nil without a rendered
+		// status or body. Already-rendered error responses (such as web.Abort(404)
+		// or validation error responses) carry a concrete status and body and
+		// are validated against the documented OpenAPI response for that status.
+		if res.Cause() != nil && res.Status == 0 && res.Body == nil {
 			return errHandler(r, wrapLaravelResponseError(matched, fmt.Errorf("response carries an unrendered framework error")))
 		}
 
@@ -209,7 +213,7 @@ func isBodilessStatus(status int) bool {
 		return true
 	}
 	switch status {
-	case http.StatusNoContent, http.StatusNotModified,
+	case http.StatusNoContent, http.StatusResetContent, http.StatusNotModified,
 		http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
 		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		return true

@@ -107,6 +107,7 @@ func (v *SchemaValidator) Formats() *FormatRegistry {
 type schemaBudget struct {
 	steps     int
 	maxSteps  int
+	errors    int
 	maxErrors int
 }
 
@@ -203,83 +204,104 @@ func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCr
 		}
 	}
 
+	// For OpenAPI 3.1 union types (e.g. type: [object, string]) or untyped
+	// schemas, type-specific keywords apply only when the runtime value has the
+	// matching JSON type.
+	isUnionOrUntyped := !schema.HasType || len(schema.Types) > 1
+	_, isStrVal := data.(string)
+	_, isArrVal := asSlice(data)
+	_, isMapVal := data.(map[string]any)
+	_, isNumVal := asFloat64(data)
+	if _, isBoolVal := data.(bool); isBoolVal {
+		isNumVal = false
+	}
+	isObjVal := isMapVal || (schemaHasType(schema, "object") && !schemaHasType(schema, "array") && isArrVal && len(data.([]any)) == 0)
+
 	// 3. Numeric keywords.
-	if schema.MultipleOf != nil {
-		if err := v.validateMultipleOf(data, *schema.MultipleOf); err != nil {
-			return err
+	if !isUnionOrUntyped || isNumVal {
+		if schema.MultipleOf != nil {
+			if err := v.validateMultipleOf(data, *schema.MultipleOf); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.Maximum != nil {
-		excl := schema.ExclusiveMaximum != nil && *schema.ExclusiveMaximum
-		if err := v.validateMaximum(data, *schema.Maximum, excl); err != nil {
-			return err
+		if schema.Maximum != nil {
+			excl := schema.ExclusiveMaximum != nil && *schema.ExclusiveMaximum
+			if err := v.validateMaximum(data, *schema.Maximum, excl); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.ExclusiveMaximumNum != nil {
-		if err := v.validateMaximum(data, *schema.ExclusiveMaximumNum, true); err != nil {
-			return err
+		if schema.ExclusiveMaximumNum != nil {
+			if err := v.validateMaximum(data, *schema.ExclusiveMaximumNum, true); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.Minimum != nil {
-		excl := schema.ExclusiveMinimum != nil && *schema.ExclusiveMinimum
-		if err := v.validateMinimum(data, *schema.Minimum, excl); err != nil {
-			return err
+		if schema.Minimum != nil {
+			excl := schema.ExclusiveMinimum != nil && *schema.ExclusiveMinimum
+			if err := v.validateMinimum(data, *schema.Minimum, excl); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.ExclusiveMinimumNum != nil {
-		if err := v.validateMinimum(data, *schema.ExclusiveMinimumNum, true); err != nil {
-			return err
+		if schema.ExclusiveMinimumNum != nil {
+			if err := v.validateMinimum(data, *schema.ExclusiveMinimumNum, true); err != nil {
+				return err
+			}
 		}
 	}
 
 	// 4. String keywords.
-	if schema.MaxLength != nil {
-		if err := v.validateMaxLength(data, *schema.MaxLength); err != nil {
-			return err
+	if !isUnionOrUntyped || isStrVal {
+		if schema.MaxLength != nil {
+			if err := v.validateMaxLength(data, *schema.MaxLength); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.MinLength != nil {
-		if err := v.validateMinLength(data, *schema.MinLength); err != nil {
-			return err
+		if schema.MinLength != nil {
+			if err := v.validateMinLength(data, *schema.MinLength); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.Pattern != nil {
-		if err := v.validatePattern(data, *schema.Pattern); err != nil {
-			return err
+		if schema.Pattern != nil {
+			if err := v.validatePattern(data, *schema.Pattern); err != nil {
+				return err
+			}
 		}
 	}
 
 	// 5. Array keywords.
-	if schema.MaxItems != nil {
-		if err := v.validateMaxItems(data, *schema.MaxItems); err != nil {
-			return err
+	if !isUnionOrUntyped || isArrVal {
+		if schema.MaxItems != nil {
+			if err := v.validateMaxItems(data, *schema.MaxItems); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.MinItems != nil {
-		if err := v.validateMinItems(data, *schema.MinItems); err != nil {
-			return err
+		if schema.MinItems != nil {
+			if err := v.validateMinItems(data, *schema.MinItems); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.UniqueItems != nil && *schema.UniqueItems {
-		if err := v.validateUniqueItems(data, budget); err != nil {
-			return err
+		if schema.UniqueItems != nil && *schema.UniqueItems {
+			if err := v.validateUniqueItems(data, budget); err != nil {
+				return err
+			}
 		}
 	}
 
 	// 6. Object size and required keywords.
-	if schema.MaxProperties != nil {
-		if err := v.validateMaxProperties(data, *schema.MaxProperties); err != nil {
-			return err
+	if !isUnionOrUntyped || isObjVal {
+		if schema.MaxProperties != nil {
+			if err := v.validateMaxProperties(data, *schema.MaxProperties); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.MinProperties != nil {
-		if err := v.validateMinProperties(data, *schema.MinProperties); err != nil {
-			return err
+		if schema.MinProperties != nil {
+			if err := v.validateMinProperties(data, *schema.MinProperties); err != nil {
+				return err
+			}
 		}
-	}
-	if schema.HasRequired {
-		if err := v.validateRequired(data, schema, bc); err != nil {
-			return err
+		if schema.HasRequired {
+			if err := v.validateRequired(data, schema, bc); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -296,29 +318,29 @@ func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCr
 	}
 
 	// 8. Array items and OpenAPI 3.1 prefixItems.
-	if len(schema.PrefixItems) > 0 {
-		if arr, ok := asSlice(data); ok {
-			for i, itemSchema := range schema.PrefixItems {
-				if i >= len(arr) {
-					break
-				}
-				if err := v.validateAt(arr[i], itemSchema, bc.AddCrumb(i), depth+1, budget); err != nil {
-					return err
+	if !isUnionOrUntyped || isArrVal {
+		if len(schema.PrefixItems) > 0 {
+			if arr, ok := asSlice(data); ok {
+				for i, itemSchema := range schema.PrefixItems {
+					if i >= len(arr) {
+						break
+					}
+					if err := v.validateAt(arr[i], itemSchema, bc.AddCrumb(i), depth+1, budget); err != nil {
+						return err
+					}
 				}
 			}
 		}
-	}
-	if schema.Items != nil {
-		if err := v.validateItems(data, schema, bc, depth, budget); err != nil {
-			return err
+		if schema.Items != nil {
+			if err := v.validateItems(data, schema, bc, depth, budget); err != nil {
+				return err
+			}
 		}
 	}
 
 	// 9. Object properties, patternProperties, and additionalProperties.
-	_, isMap := data.(map[string]any)
-	isObjectSchema := schemaHasType(schema, "object")
 	hasObjectKeywords := len(schema.Properties) > 0 || len(schema.PatternProperties) > 0 || schema.AdditionalProperties != nil || schema.AdditionalPropertiesRef != nil
-	if hasObjectKeywords && (isObjectSchema || isMap) {
+	if hasObjectKeywords && isObjVal {
 		if err := v.validateProperties(data, schema, bc, depth, budget); err != nil {
 			return err
 		}
@@ -805,6 +827,10 @@ func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *Bread
 			}
 			sub := schema.PatternProperties[pat]
 			for _, k := range dataKeys {
+				budget.steps++
+				if budget.steps > budget.maxSteps {
+					return fmt.Errorf("%w: schema evaluation exceeded MaxSchemaSteps (%d)", ErrLimitExceeded, budget.maxSteps)
+				}
 				if re.MatchString(k) {
 					matchedByPattern[k] = true
 					if err := v.validateAt(obj[k], sub, bc.AddCrumb(k), depth+1, budget); err != nil {
@@ -829,18 +855,14 @@ func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *Bread
 	}
 
 	if schema.AdditionalProperties != nil && !*schema.AdditionalProperties {
-		var unexpected []string
 		for _, k := range sortedMapKeys(obj) {
 			if _, declared := schema.Properties[k]; !declared && !matchedByPattern[k] {
-				unexpected = append(unexpected, k)
+				return newKeywordMismatch(
+					"additionalProperties",
+					data,
+					"Data has additional properties which are not allowed",
+				)
 			}
-		}
-		if len(unexpected) > 0 {
-			return newKeywordMismatch(
-				"additionalProperties",
-				data,
-				fmt.Sprintf("Data has additional properties (%s) which are not allowed", strings.Join(unexpected, ",")),
-			)
 		}
 	}
 
@@ -858,7 +880,8 @@ func (v *SchemaValidator) validateOneOf(data any, subs []*Schema, bc *BreadCrumb
 		}
 		var se *SchemaError
 		if errors.As(err, &se) {
-			if len(inner) < budget.maxErrors {
+			if budget.errors < budget.maxErrors {
+				budget.errors++
 				inner = append(inner, se)
 			}
 		} else {
@@ -883,7 +906,8 @@ func (v *SchemaValidator) validateAnyOf(data any, subs []*Schema, bc *BreadCrumb
 		}
 		var se *SchemaError
 		if errors.As(err, &se) {
-			if len(inner) < budget.maxErrors {
+			if budget.errors < budget.maxErrors {
+				budget.errors++
 				inner = append(inner, se)
 			}
 		} else {

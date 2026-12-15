@@ -13,7 +13,7 @@ url = "https://github.com/thephpleague/openapi-psr7-validator"
 # The fixtures come from their owner, the Rust port of league/openapi-psr7-validator.
 # `scripts/kit parity sync` copies them into `path`; ability ids are shared.
 count = 137
-source = "github.com/bowerbird-si/laravel-rust-openapi-validator@ce6e36beff06ad7b7a81c5edbc65c18694876d39:conformance/fixtures"
+source = "github.com/bowerbird-si/laravel-rust-openapi-validator@4bff21c6b1b9789656377bae880e5fda53d1d572:conformance/fixtures"
 path = "testdata/conformance"
 
 [parity]
@@ -67,9 +67,20 @@ tests = [
 
 [[ability]]
 id = "builder.from_schema"
-upstream = "ValidatorBuilder::fromSchema(OpenApi $schema) (Go replaces PHP cebe SchemaFactory/setSchemaFactory with FromDocument and laravelopenapivalidator.FromBuilderDocument)"
+upstream = "ValidatorBuilder::fromSchema(OpenApi $schema)"
 status = "covered"
 core = true
+tests = [
+  "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
+  "laravelopenapivalidator/adapter_test.go::TestLaravelMiddlewareAndBuilderIntegrationAndTestHelpers",
+]
+
+[[ability]]
+id = "builder.set_schema_factory"
+upstream = "ValidatorBuilder::setSchemaFactory(SchemaFactory $factory)"
+status = "diverged"
+core = false
+reason = "PHP SchemaFactory is a cebe/php-openapi loader hook; Go callers supply pre-built documents via ValidatorBuilder.FromDocument(*Document) or laravelopenapivalidator.FromBuilderDocument(*openapibuilder.Document)."
 tests = [
   "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
   "laravelopenapivalidator/adapter_test.go::TestLaravelMiddlewareAndBuilderIntegrationAndTestHelpers",
@@ -373,9 +384,20 @@ core = true
 tests = [
   "conformance_test.go::TestPHPConformanceSecurity",
   "security_test.go::TestSecurityBodySizeAndMultipartPartLimitsAndNoSecretLeak",
+  "security_test.go::TestSecurityStrictCredentialWireFormatValidation",
   "testdata/conformance/security.json#security-http-bearer-valid",
   "testdata/conformance/security.json#security-http-bearer-wrong-prefix",
   "testdata/conformance/security.json#security-http-basic-valid",
+]
+
+[[ability]]
+id = "security.unsupported_schemes"
+upstream = "SecurityValidator fallback for non-basic/bearer HTTP schemes (e.g. digest) and unsupported scheme types (oauth2, openIdConnect) in OR security arrays"
+status = "diverged"
+core = false
+reason = "Security-first fail-closed divergence: unsupported HTTP schemes (such as digest), unsupported apiKey.in values, and unsupported security scheme types (oauth2, openIdConnect, mutualTLS) fail closed with ErrInvalidSchema at both compile time and request time instead of silently passing or falling through to another OR branch."
+tests = [
+  "security_test.go::TestSecurityRejectsUnsupportedSecuritySchemesAndUndefinedRefs",
 ]
 
 [[ability]]

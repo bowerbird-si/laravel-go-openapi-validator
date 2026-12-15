@@ -257,30 +257,59 @@ func buildHTTPRequest(t *testing.T, in fixtureRequestInput) *http.Request {
 		}
 	}
 	if len(in.ParsedBody) > 0 || len(in.UploadedFiles) > 0 {
-		mf := &multipart.Form{
-			Value: make(map[string][]string),
-			File:  make(map[string][]*multipart.FileHeader),
-		}
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
 		for k, v := range in.ParsedBody {
 			switch pv := v.(type) {
 			case []any:
 				for _, elem := range pv {
-					mf.Value[k] = append(mf.Value[k], fmt.Sprint(elem))
+					if err := mw.WriteField(k, fmt.Sprint(elem)); err != nil {
+						t.Fatal(err)
+					}
 				}
 			default:
-				mf.Value[k] = []string{fmt.Sprint(pv)}
+				if err := mw.WriteField(k, fmt.Sprint(pv)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		writeUploadedFile := func(field string, raw any) {
+			filename := "synthetic.bin"
+			content := "synthetic-bytes"
+			if fm, ok := raw.(map[string]any); ok {
+				if fn, ok := fm["filename"].(string); ok && fn != "" {
+					filename = fn
+				}
+				if ct, ok := fm["content"].(string); ok {
+					content = ct
+				}
+			}
+			fw, err := mw.CreateFormFile(field, filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fw.Write([]byte(content)); err != nil {
+				t.Fatal(err)
 			}
 		}
 		for k, v := range in.UploadedFiles {
 			switch fv := v.(type) {
 			case []any:
-				for range fv {
-					mf.File[k] = append(mf.File[k], &multipart.FileHeader{Filename: "synthetic.bin"})
+				for _, elem := range fv {
+					writeUploadedFile(k, elem)
 				}
 			default:
-				mf.File[k] = []*multipart.FileHeader{{Filename: "synthetic.bin"}}
+				writeUploadedFile(k, fv)
 			}
 		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		mf, err := multipart.NewReader(bytes.NewReader(buf.Bytes()), mw.Boundary()).ReadForm(1 << 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = mf.RemoveAll() })
 		req.MultipartForm = mf
 	}
 	return req

@@ -3,6 +3,7 @@ package openapivalidator_test
 import (
 	"bytes"
 	"errors"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -420,12 +421,40 @@ paths:
 			},
 		},
 	}
-	v, err := openapivalidator.NewBuilder().FromDocument(manualDoc).ServerRequestValidator()
-	if err != nil {
-		t.Fatal(err)
+	// FromDocument validates security declarations immediately at build time.
+	if _, err := openapivalidator.NewBuilder().FromDocument(manualDoc).ServerRequestValidator(); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+		t.Fatalf("FromDocument manual oauth2 doc expected ErrInvalidSchema, got %v", err)
 	}
-	if _, err := v.Validate(httptest.NewRequest(http.MethodGet, "/x", nil)); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
-		t.Fatalf("manual oauth2 doc expected ErrInvalidSchema, got %v", err)
+	// Direct NewServerRequestValidator also fails closed at request time even when
+	// an earlier OR branch would have matched.
+	manualDocOR := &openapivalidator.Document{
+		OpenAPI: "3.0.3",
+		Servers: []openapivalidator.Server{{URL: "/"}},
+		Components: openapivalidator.Components{
+			SecuritySchemes: map[string]*openapivalidator.SecurityScheme{
+				"bearerAuth": {Type: "http", Scheme: "bearer"},
+				"oauth":      {Type: "oauth2"},
+			},
+		},
+		PathOrder: []string{"/x"},
+		Paths: map[string]*openapivalidator.PathItem{
+			"/x": {
+				Operations: map[string]*openapivalidator.Operation{
+					"get": {
+						Security: []openapivalidator.SecurityRequirement{
+							{"bearerAuth": {}},
+							{"oauth": {}},
+						},
+					},
+				},
+			},
+		},
+	}
+	vDirect := openapivalidator.NewServerRequestValidator(manualDocOR, openapivalidator.DefaultLimits(), nil)
+	reqOR := httptest.NewRequest(http.MethodGet, "/x", nil)
+	reqOR.Header.Set("Authorization", "Bearer valid-tok")
+	if _, err := vDirect.Validate(reqOR); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+		t.Fatalf("direct validator with matching first OR branch + unsupported second branch expected ErrInvalidSchema, got %v", err)
 	}
 }
 
@@ -587,6 +616,14 @@ paths:
 			req: func() *http.Request {
 				r := httptest.NewRequest(http.MethodGet, "/ck", nil)
 				r.Header.Set("Cookie", "sess_key=")
+				return r
+			},
+		},
+		{
+			name: "apikey-cookie-quoted-empty",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/ck", nil)
+				r.Header.Set("Cookie", `sess_key=""`)
 				return r
 			},
 		},
@@ -1080,5 +1117,247 @@ paths:
 	reqBigNoSchema.Header.Set("Content-Type", "text/plain")
 	if _, err := vB.Validate(reqBigNoSchema); !errors.Is(err, openapivalidator.ErrLimitExceeded) {
 		t.Fatalf("oversized body with nil schema expected ErrLimitExceeded, got %v", err)
+	}
+}
+
+func TestSecurityServeMuxParityEscapedSegmentsAndFinalHardening(t *testing.T) {
+	// 1. Escaped static segment (/users/%6d%65) matches /users/me consistently with http.ServeMux.
+	muxSpec := `
+openapi: "3.0.3"
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+paths:
+  /users/me:
+    get:
+      security: [{ bearerAuth: [] }]
+      responses: { "200": { description: ok } }
+  /users/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses: { "200": { description: ok } }
+`
+	vMux, err := openapivalidator.NewBuilder().FromYAML(muxSpec).ServerRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	muxDispatched := ""
+	mux.HandleFunc("GET /users/me", func(w http.ResponseWriter, _ *http.Request) {
+		muxDispatched = "/users/me"
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		muxDispatched = "/users/{id}"
+		w.WriteHeader(http.StatusOK)
+	})
+
+	reqEscaped := httptest.NewRequest(http.MethodGet, "/users/%6d%65", nil)
+	mux.ServeHTTP(httptest.NewRecorder(), reqEscaped)
+	if muxDispatched != "/users/me" {
+		t.Fatalf("ServeMux dispatched %q, expected /users/me", muxDispatched)
+	}
+	// Validator MUST select /users/me (requiring bearer auth), NOT fall into public /users/{id}.
+	if _, err := vMux.Validate(reqEscaped); !errors.Is(err, openapivalidator.ErrInvalidSecurity) {
+		t.Fatalf("escaped static path /users/%%6d%%65 without auth must fail with ErrInvalidSecurity, got %v", err)
+	}
+	reqEscapedAuth := httptest.NewRequest(http.MethodGet, "/users/%6d%65", nil)
+	reqEscapedAuth.Header.Set("Authorization", "Bearer valid-tok")
+	matched, err := vMux.Validate(reqEscapedAuth)
+	if err != nil || matched.Path != "/users/me" {
+		t.Fatalf("escaped static path with auth expected /users/me, got (%v, %v)", matched, err)
+	}
+
+	// 2. Schema-free required body, empty required text/plain, pre-parsed multipart without
+	// boundary, math.MaxInt64 file size overflow, file+value collision, unreadable FileHeader.
+	bodyHardSpec := `
+openapi: "3.0.3"
+paths:
+  /bin:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {}
+          text/plain:
+            schema: { type: string }
+      responses: { "200": { description: ok } }
+  /mp:
+    post:
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                field: { type: string }
+      responses: { "200": { description: ok } }
+`
+	vBody, err := openapivalidator.NewBuilder().FromYAML(bodyHardSpec).ServerRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqEmptyBin := httptest.NewRequest(http.MethodPost, "/bin", nil)
+	reqEmptyBin.Header.Set("Content-Type", "application/octet-stream")
+	if _, err := vBody.Validate(reqEmptyBin); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("empty required schema-free octet-stream expected ErrInvalidBody, got %v", err)
+	}
+	reqEmptyText := httptest.NewRequest(http.MethodPost, "/bin", nil)
+	reqEmptyText.Header.Set("Content-Type", "text/plain")
+	if _, err := vBody.Validate(reqEmptyText); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("empty required text/plain expected ErrInvalidBody, got %v", err)
+	}
+	// Pre-parsed multipart without boundary fails.
+	reqNoBoundary := httptest.NewRequest(http.MethodPost, "/mp", nil)
+	reqNoBoundary.Header.Set("Content-Type", "multipart/form-data")
+	reqNoBoundary.MultipartForm = &multipart.Form{Value: map[string][]string{"field": {"ok"}}}
+	if _, err := vBody.Validate(reqNoBoundary); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("pre-parsed multipart without boundary expected ErrInvalidBody, got %v", err)
+	}
+	// FileHeader with Size == math.MaxInt64 must not overflow int64 addition.
+	reqMaxInt := httptest.NewRequest(http.MethodPost, "/mp", nil)
+	reqMaxInt.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	reqMaxInt.MultipartForm = &multipart.Form{
+		File: map[string][]*multipart.FileHeader{
+			"field": {{Filename: "huge.bin", Size: math.MaxInt64}},
+		},
+	}
+	if _, err := vBody.Validate(reqMaxInt); !errors.Is(err, openapivalidator.ErrLimitExceeded) {
+		t.Fatalf("FileHeader Size=MaxInt64 expected ErrLimitExceeded, got %v", err)
+	}
+	// Unreadable FileHeader (no backing bytes) fails closed instead of placeholder string.
+	reqUnreadable := httptest.NewRequest(http.MethodPost, "/mp", nil)
+	reqUnreadable.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	reqUnreadable.MultipartForm = &multipart.Form{
+		File: map[string][]*multipart.FileHeader{
+			"field": {{Filename: "ghost.bin", Size: 5}},
+		},
+	}
+	if _, err := vBody.Validate(reqUnreadable); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("unreadable FileHeader expected ErrInvalidBody, got %v", err)
+	}
+	// Same-name Value + File in MultipartForm must combine into slice (rejected by type: string).
+	var mpBuf bytes.Buffer
+	mpW := multipart.NewWriter(&mpBuf)
+	_ = mpW.WriteField("field", "text-val")
+	fw, _ := mpW.CreateFormFile("field", "f.txt")
+	_, _ = fw.Write([]byte("file-val"))
+	_ = mpW.Close()
+	mf, err := multipart.NewReader(bytes.NewReader(mpBuf.Bytes()), mpW.Boundary()).ReadForm(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mf.RemoveAll() })
+	reqCollision := httptest.NewRequest(http.MethodPost, "/mp", nil)
+	reqCollision.Header.Set("Content-Type", mpW.FormDataContentType())
+	reqCollision.MultipartForm = mf
+	if _, err := vBody.Validate(reqCollision); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("same-name Value+File collision against string schema expected ErrInvalidBody, got %v", err)
+	}
+
+	// 3. Diagnostic redaction: unmatched path, unexpected Content-Type, additionalProperties: false.
+	marker := "SYNTHETIC_LEAK_MARKER_4455"
+	_, err = vBody.Validate(httptest.NewRequest(http.MethodGet, "/secret/"+marker, nil))
+	if !errors.Is(err, openapivalidator.ErrNoOperation) {
+		t.Fatalf("expected ErrNoOperation, got %v", err)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("unmatched-route error leaked path marker: %s", err.Error())
+	}
+	var ve *openapivalidator.ValidationError
+	if errors.As(err, &ve) && strings.Contains(ve.Address.Path, marker) {
+		t.Fatalf("unmatched-route ValidationError.Address.Path leaked marker: %q", ve.Address.Path)
+	}
+
+	reqBadCT := httptest.NewRequest(http.MethodPost, "/bin", strings.NewReader("hi"))
+	reqBadCT.Header.Set("Content-Type", "application/"+marker)
+	_, err = vBody.Validate(reqBadCT)
+	if !errors.Is(err, openapivalidator.ErrInvalidHeaders) {
+		t.Fatalf("expected ErrInvalidHeaders, got %v", err)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("unexpected Content-Type error leaked marker: %s", err.Error())
+	}
+
+	sv := openapivalidator.NewSchemaValidator(openapivalidator.ValidateAsRequest)
+	apFalse, err := openapivalidator.ParseSchemaFromJSON([]byte(`{"type":"object","additionalProperties":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sv.Validate(map[string]any{marker: 1}, apFalse)
+	if !errors.Is(err, openapivalidator.ErrKeywordMismatch) {
+		t.Fatalf("expected ErrKeywordMismatch, got %v", err)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("additionalProperties: false error leaked key marker: %s", err.Error())
+	}
+
+	// 4. Malformed contract fields: explicit null security, null required, unknown parameter.in.
+	badNulls := []string{
+		"openapi: '3.0.3'\nsecurity: null\npaths: {}\n",
+		"openapi: '3.0.3'\npaths:\n  /x:\n    get:\n      parameters:\n        - name: a\n          in: query\n          required: null\n          schema: { type: string }\n      responses: { '200': { description: ok } }\n",
+		"openapi: '3.0.3'\npaths:\n  /x:\n    get:\n      parameters:\n        - name: a\n          in: unknownLoc\n          required: true\n          schema: { type: string }\n      responses: { '200': { description: ok } }\n",
+	}
+	for i, s := range badNulls {
+		if _, err := openapivalidator.NewBuilder().FromYAML(s).Document(); !errors.Is(err, openapivalidator.ErrInvalidSchema) {
+			t.Fatalf("badNulls[%d]: expected ErrInvalidSchema, got %v", i, err)
+		}
+	}
+
+	// 5. Resource limits: shared MaxCombinatorErrors, patternProperties step charging, YAML precheck depth.
+	limComb := openapivalidator.DefaultLimits()
+	limComb.MaxCombinatorErrors = 2
+	svComb := openapivalidator.NewSchemaValidator(openapivalidator.ValidateAsRequest, openapivalidator.WithSchemaLimits(limComb))
+	intLeaf := &openapivalidator.Schema{HasType: true, Types: []string{"integer"}}
+	nestedAnyOf := &openapivalidator.Schema{
+		AnyOf: []*openapivalidator.Schema{
+			{AnyOf: []*openapivalidator.Schema{intLeaf, intLeaf, intLeaf}},
+			{AnyOf: []*openapivalidator.Schema{intLeaf, intLeaf, intLeaf}},
+		},
+	}
+	err = svComb.Validate("str", nestedAnyOf)
+	var se *openapivalidator.SchemaError
+	if !errors.As(err, &se) {
+		t.Fatalf("expected *SchemaError, got %v", err)
+	}
+	var countInner func(*openapivalidator.SchemaError) int
+	countInner = func(e *openapivalidator.SchemaError) int {
+		total := len(e.Inner)
+		for _, child := range e.Inner {
+			total += countInner(child)
+		}
+		return total
+	}
+	if total := countInner(se); total > limComb.MaxCombinatorErrors {
+		t.Fatalf("shared MaxCombinatorErrors=%d exceeded: retained %d inner errors", limComb.MaxCombinatorErrors, total)
+	}
+
+	limPat := openapivalidator.DefaultLimits()
+	limPat.MaxSchemaSteps = 10
+	svPat := openapivalidator.NewSchemaValidator(openapivalidator.ValidateAsRequest, openapivalidator.WithSchemaLimits(limPat))
+	patSchema := &openapivalidator.Schema{
+		HasType: true,
+		Types:   []string{"object"},
+		PatternProperties: map[string]*openapivalidator.Schema{
+			"^match-a-": intLeaf,
+			"^match-b-": intLeaf,
+			"^match-c-": intLeaf,
+		},
+	}
+	manyKeys := map[string]any{"k1": 1, "k2": 2, "k3": 3, "k4": 4}
+	if err := svPat.Validate(manyKeys, patSchema); !errors.Is(err, openapivalidator.ErrLimitExceeded) {
+		t.Fatalf("patternProperties non-match scans expected ErrLimitExceeded, got %v", err)
+	}
+
+	limYAML := openapivalidator.DefaultLimits()
+	limYAML.MaxYAMLDepth = 8
+	deepYAML := strings.Repeat("[", 20) + strings.Repeat("]", 20)
+	if _, err := openapivalidator.NewBuilder().WithLimits(limYAML).FromYAML(deepYAML).Document(); !errors.Is(err, openapivalidator.ErrLimitExceeded) {
+		t.Fatalf("deeply nested flow YAML expected ErrLimitExceeded, got %v", err)
 	}
 }

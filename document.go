@@ -285,11 +285,84 @@ func orderedToPlain(v any) any {
 	}
 }
 
+// precheckYAMLBytes bounds raw YAML flow nesting depth and rough structural
+// token count before yaml.Unmarshal builds a yaml.Node tree.
+func precheckYAMLBytes(raw []byte, limits Limits) error {
+	flowDepth := 0
+	tokens := 0
+	inSingle := false
+	inDouble := false
+	escaped := false
+	inComment := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(raw) && raw[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' || raw[i-1] == '\n' || raw[i-1] == '\r' {
+				inComment = true
+			}
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '[', '{':
+			flowDepth++
+			if flowDepth > limits.MaxYAMLDepth {
+				return fmt.Errorf("%w: YAML nesting depth exceeded MaxYAMLDepth (%d)", ErrLimitExceeded, limits.MaxYAMLDepth)
+			}
+			tokens++
+		case ']', '}':
+			if flowDepth > 0 {
+				flowDepth--
+			}
+		case ',', '\n':
+			tokens++
+		}
+		if tokens > limits.MaxYAMLNodes*2 {
+			return fmt.Errorf("%w: YAML structural token count exceeded MaxYAMLNodes (%d)", ErrLimitExceeded, limits.MaxYAMLNodes)
+		}
+	}
+	return nil
+}
+
 // parseYAMLDocument decodes raw YAML into an orderedMap with strict size,
 // depth, duplicate-key, and cumulative alias/node limits.
 func parseYAMLDocument(raw []byte, limits Limits, visited *int) (*orderedMap, error) {
 	if int64(len(raw)) > limits.MaxDocumentBytes {
 		return nil, fmt.Errorf("%w: document exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, limits.MaxDocumentBytes)
+	}
+	if err := precheckYAMLBytes(raw, limits); err != nil {
+		return nil, err
 	}
 
 	var docNode yaml.Node

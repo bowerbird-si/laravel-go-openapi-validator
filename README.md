@@ -74,7 +74,7 @@ Follows [league/openapi-psr7-validator](https://github.com/thephpleague/openapi-
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 51 | 50 | 1 | 0 | 137 | 2026-12-15 |
+| full | 53 | 50 | 3 | 0 | 137 | 2026-12-15 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-openapi-validator/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
@@ -86,7 +86,7 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 - **Per-builder format registry:** `ValidatorBuilder.WithFormat` and `NewFormatRegistry()` scope custom format registrations per validator instead of mutating a global static registry (`FormatsContainer::registerFormat`).
 - **Fail-closed security, routing, and OpenAPI 3.1 subset:** Unsupported security schemes (`oauth2`, `openIdConnect`, `mutualTLS`) fail closed with `ErrInvalidSchema`; `http` (`basic`/`bearer`) and `apiKey` validate unambiguous wire-format syntax; ambiguous overlapping operations fail closed without falling through after a security failure; optional absent request bodies without `Content-Type` pass while required bodies fail closed; OpenAPI 3.1 support covers `type` arrays, `const`, `prefixItems`, `patternProperties`, boolean schemas, numeric `exclusiveMinimum`/`exclusiveMaximum`, conjunctive `$ref` siblings, and `null` enforcement against `enum`/`const`/combinators.
 - **Bounded `$ref`, document, schema, and body limits:** Remote `$ref` URLs are rejected unconditionally, local file `$ref`s are confined to `AllowedRefDir` (or the loaded spec file's parent directory) via `os.OpenRoot`, cache keys bind loader policy, and `Limits` caps cumulative document bytes and YAML/JSON nodes, `$ref` depth and steps, schema depth and steps, body bytes, multipart part counts, and query/form parameters.
-- **Redacted validation diagnostics:** Raw header, cookie, query, path, schema input, and filesystem path values are excluded from validation errors, `VerboseMessage()`, loader errors, and default middleware HTTP responses.
+- **Redacted validation diagnostics:** Default middleware HTTP responses use fixed generic messages. Direct `ValidationError`, `SchemaError`, and loader errors omit raw header, cookie, query, path, unmatched URL path, unexpected `Content-Type`, schema input, and filesystem path values. Structured `SchemaError.BreadCrumb` pointers (and `VerboseMessage()`) retain JSON property paths, including dynamic keys matched by `additionalProperties` schemas or `patternProperties`, for pointer reporting in logs and tests.
 
 ## Installation and configuration
 
@@ -101,7 +101,7 @@ See the [guide](docs/index.md), starting with [Getting started](docs/getting-sta
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-38 tests · 137 PHP fixtures · 11 fuzz targets (counted by `kit readme`)
+39 tests · 137 PHP fixtures · 11 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

@@ -1019,6 +1019,11 @@ func findSingleCookieAPIKey(headers http.Header, targetName string, limits Limit
 					if !hasEq || found {
 						ambiguous = true
 					}
+					// Match Go net/http RFC 6265 cookie-value unquoting so
+					// quoted empty values (`name=""`) are treated as empty.
+					if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+						v = v[1 : len(v)-1]
+					}
 					found = true
 					val = v
 				}

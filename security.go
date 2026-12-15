@@ -31,6 +31,26 @@ func validateSecurity(finder *SpecFinder, addr OperationAddress, req *http.Reque
 
 	schemes := finder.FindSecuritySchemes()
 
+	// Validate every declared scheme reference across all OR alternatives before
+	// evaluating any branch so an earlier matching branch cannot mask an
+	// undefined or unsupported scheme declaration.
+	for _, requirement := range securitySpecs {
+		names := make([]string, 0, len(requirement))
+		for name := range requirement {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, schemeName := range names {
+			scheme, ok := schemes[schemeName]
+			if !ok || scheme == nil {
+				return newInvalidSchemaError(fmt.Sprintf("Mentioned security scheme '%s' not found in the given spec", schemeName), nil)
+			}
+			if err := validateSecuritySchemeDefinition(schemeName, scheme); err != nil {
+				return err
+			}
+		}
+	}
+
 	// OR-union across requirement entries.
 	for _, requirement := range securitySpecs {
 		if len(requirement) == 0 {
