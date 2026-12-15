@@ -286,8 +286,8 @@ func orderedToPlain(v any) any {
 }
 
 // parseYAMLDocument decodes raw YAML into an orderedMap with strict size,
-// depth, and alias/node limits.
-func parseYAMLDocument(raw []byte, limits Limits) (*orderedMap, error) {
+// depth, duplicate-key, and cumulative alias/node limits.
+func parseYAMLDocument(raw []byte, limits Limits, visited *int) (*orderedMap, error) {
 	if int64(len(raw)) > limits.MaxDocumentBytes {
 		return nil, fmt.Errorf("%w: document exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, limits.MaxDocumentBytes)
 	}
@@ -308,8 +308,11 @@ func parseYAMLDocument(raw []byte, limits Limits) (*orderedMap, error) {
 		root = root.Content[0]
 	}
 
-	nodesVisited := 0
-	val, err := decodeYAMLNode(root, 0, &nodesVisited, limits)
+	localVisited := 0
+	if visited == nil {
+		visited = &localVisited
+	}
+	val, err := decodeYAMLNode(root, 0, visited, limits)
 	if err != nil {
 		return nil, err
 	}
@@ -344,6 +347,9 @@ func decodeYAMLNode(node *yaml.Node, depth int, visited *int, limits Limits) (an
 		}
 		return decodeYAMLNode(node.Content[0], depth+1, visited, limits)
 	case yaml.MappingNode:
+		if len(node.Content)/2 > limits.MaxYAMLNodes-*visited {
+			return nil, fmt.Errorf("%w: YAML mapping exceeds remaining MaxYAMLNodes (%d)", ErrLimitExceeded, limits.MaxYAMLNodes)
+		}
 		m := newOrderedMap()
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			kNode := node.Content[i]
@@ -364,6 +370,9 @@ func decodeYAMLNode(node *yaml.Node, depth int, visited *int, limits Limits) (an
 				return nil, err
 			}
 			keyStr := yamlKeyString(kVal)
+			if _, exists := m.values[keyStr]; exists {
+				return nil, newInvalidSchemaError(fmt.Sprintf("duplicate mapping key %q in YAML document", keyStr), nil)
+			}
 			vVal, err := decodeYAMLNode(vNode, depth+1, visited, limits)
 			if err != nil {
 				return nil, err
@@ -372,6 +381,9 @@ func decodeYAMLNode(node *yaml.Node, depth int, visited *int, limits Limits) (an
 		}
 		return m, nil
 	case yaml.SequenceNode:
+		if len(node.Content) > limits.MaxYAMLNodes-*visited {
+			return nil, fmt.Errorf("%w: YAML sequence exceeds remaining MaxYAMLNodes (%d)", ErrLimitExceeded, limits.MaxYAMLNodes)
+		}
 		out := make([]any, 0, len(node.Content))
 		for _, item := range node.Content {
 			v, err := decodeYAMLNode(item, depth+1, visited, limits)
@@ -468,13 +480,18 @@ func decodeYAMLScalar(node *yaml.Node) (any, error) {
 	}
 }
 
-// parseJSONDocument decodes raw JSON into an orderedMap with strict size and
-// depth bounds while preserving object key order and int64 vs float64 types.
-func parseJSONDocument(raw []byte, limits Limits) (*orderedMap, error) {
+// parseJSONDocument decodes raw JSON into an orderedMap with strict size,
+// depth, duplicate-key, and cumulative node limits while preserving object key
+// order and int64 vs float64 types.
+func parseJSONDocument(raw []byte, limits Limits, visited *int) (*orderedMap, error) {
 	if int64(len(raw)) > limits.MaxDocumentBytes {
 		return nil, fmt.Errorf("%w: document exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, limits.MaxDocumentBytes)
 	}
-	val, err := decodeOrderedJSON(raw, limits.MaxYAMLDepth)
+	localVisited := 0
+	if visited == nil {
+		visited = &localVisited
+	}
+	val, err := decodeOrderedJSON(raw, limits.MaxYAMLDepth, limits.MaxYAMLNodes, visited)
 	if err != nil {
 		return nil, err
 	}
@@ -485,32 +502,37 @@ func parseJSONDocument(raw []byte, limits Limits) (*orderedMap, error) {
 	return obj, nil
 }
 
-func decodeOrderedJSON(raw []byte, maxDepth int) (any, error) {
+func decodeOrderedJSON(raw []byte, maxDepth, maxNodes int, visited *int) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	val, err := readOrderedJSONValue(dec, 0, maxDepth)
+	val, err := readOrderedJSONValue(dec, 0, maxDepth, maxNodes, visited)
 	if err != nil {
 		return nil, err
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, newInvalidSchemaError("unexpected trailing JSON data", err)
 	}
 	return val, nil
 }
 
-func readOrderedJSONValue(dec *json.Decoder, depth, maxDepth int) (any, error) {
+func readOrderedJSONValue(dec *json.Decoder, depth, maxDepth, maxNodes int, visited *int) (any, error) {
 	if depth > maxDepth {
 		return nil, fmt.Errorf("%w: JSON nesting depth exceeded limit (%d)", ErrLimitExceeded, maxDepth)
+	}
+	if visited != nil {
+		*visited++
+		if *visited > maxNodes {
+			return nil, fmt.Errorf("%w: JSON document node count exceeded MaxYAMLNodes (%d)", ErrLimitExceeded, maxNodes)
+		}
 	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, newInvalidSchemaError(fmt.Sprintf("failed to parse JSON: %v", err), err)
 	}
-	return finishOrderedJSONToken(dec, tok, depth, maxDepth)
+	return finishOrderedJSONToken(dec, tok, depth, maxDepth, maxNodes, visited)
 }
 
-func finishOrderedJSONToken(dec *json.Decoder, tok json.Token, depth, maxDepth int) (any, error) {
+func finishOrderedJSONToken(dec *json.Decoder, tok json.Token, depth, maxDepth, maxNodes int, visited *int) (any, error) {
 	switch t := tok.(type) {
 	case json.Delim:
 		switch t {
@@ -525,7 +547,10 @@ func finishOrderedJSONToken(dec *json.Decoder, tok json.Token, depth, maxDepth i
 				if !ok {
 					return nil, newInvalidSchemaError("JSON object key must be string", nil)
 				}
-				v, err := readOrderedJSONValue(dec, depth+1, maxDepth)
+				if _, exists := m.values[key]; exists {
+					return nil, newInvalidSchemaError(fmt.Sprintf("duplicate object key %q in JSON document", key), nil)
+				}
+				v, err := readOrderedJSONValue(dec, depth+1, maxDepth, maxNodes, visited)
 				if err != nil {
 					return nil, err
 				}
@@ -539,7 +564,7 @@ func finishOrderedJSONToken(dec *json.Decoder, tok json.Token, depth, maxDepth i
 		case '[':
 			arr := make([]any, 0)
 			for dec.More() {
-				v, err := readOrderedJSONValue(dec, depth+1, maxDepth)
+				v, err := readOrderedJSONValue(dec, depth+1, maxDepth, maxNodes, visited)
 				if err != nil {
 					return nil, err
 				}
@@ -584,8 +609,7 @@ func decodeJSONData(raw []byte, maxDepth int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("unexpected trailing tokens after JSON value")
 	}
 	return val, nil

@@ -82,9 +82,11 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 ## Differences from PHP
 
 - **No Slim 3 adapter (`middleware.slim_adapter`):** PHP's `PSR15\SlimAdapter` adapts PSR-15 middleware to Slim 3 double-pass middleware. In Go, use `openapivalidator.ValidationMiddleware` for standard `net/http` handlers and `laravelopenapivalidator.Middleware()` for Laravel for Go `web.Middleware`.
+- **No `cebe/php-openapi` schema factory (`ValidatorBuilder::setSchemaFactory`):** Use `ValidatorBuilder.FromDocument(*Document)` or `laravelopenapivalidator.FromBuilderDocument(*openapibuilder.Document)` instead of PHP's `SchemaFactory`.
 - **Per-builder format registry:** `ValidatorBuilder.WithFormat` and `NewFormatRegistry()` scope custom format registrations per validator instead of mutating a global static registry (`FormatsContainer::registerFormat`).
-- **Bounded `$ref`, document, and body limits:** Remote `$ref` URLs are rejected unconditionally, local file `$ref`s are confined to `AllowedRefDir` (or the loaded spec file's parent directory) via `os.OpenRoot`, and `Limits` caps document bytes, YAML alias expansions, `$ref` depth and steps, body bytes, multipart part counts, and schema recursion depth.
-- **No credential echo in security errors:** `SecurityValidator` errors never echo raw `Authorization`, API key, or cookie values.
+- **Fail-closed security, routing, and OpenAPI 3.1 subset:** Unsupported security schemes (`oauth2`, `openIdConnect`, `mutualTLS`) fail closed with `ErrInvalidSchema`; `http` (`basic`/`bearer`) and `apiKey` validate unambiguous wire-format syntax; ambiguous overlapping operations fail closed without falling through after a security failure; optional absent request bodies without `Content-Type` pass while required bodies fail closed; OpenAPI 3.1 support covers `type` arrays, `const`, `prefixItems`, `patternProperties`, boolean schemas, numeric `exclusiveMinimum`/`exclusiveMaximum`, conjunctive `$ref` siblings, and `null` enforcement against `enum`/`const`/combinators.
+- **Bounded `$ref`, document, schema, and body limits:** Remote `$ref` URLs are rejected unconditionally, local file `$ref`s are confined to `AllowedRefDir` (or the loaded spec file's parent directory) via `os.OpenRoot`, cache keys bind loader policy, and `Limits` caps cumulative document bytes and YAML/JSON nodes, `$ref` depth and steps, schema depth and steps, body bytes, multipart part counts, and query/form parameters.
+- **Redacted validation diagnostics:** Raw header, cookie, query, path, schema input, and filesystem path values are excluded from validation errors, `VerboseMessage()`, loader errors, and default middleware HTTP responses.
 
 ## Installation and configuration
 
@@ -99,7 +101,7 @@ See the [guide](docs/index.md), starting with [Getting started](docs/getting-sta
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-25 tests · 137 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+38 tests · 137 PHP fixtures · 11 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

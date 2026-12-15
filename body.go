@@ -22,6 +22,7 @@ func validateBody(
 	addr OperationAddress,
 	addrStr string,
 	mediaTypeSpecs map[string]*MediaType,
+	bodyRequired bool,
 	headers http.Header,
 	body *io.ReadCloser,
 	parsedForm *multipart.Form,
@@ -32,8 +33,19 @@ func validateBody(
 		return nil
 	}
 
+	rawBody, err := readAndRestoreBody(body, limits.MaxBodyBytes)
+	if err != nil {
+		return err
+	}
+
 	rawCT := headers.Get("Content-Type")
 	if rawCT == "" {
+		// An optional requestBody with no payload and no parsed multipart form
+		// may omit Content-Type. A required body or a non-empty payload without
+		// Content-Type fails closed.
+		if !bodyRequired && len(rawBody) == 0 && parsedForm == nil {
+			return nil
+		}
 		return &ValidationError{
 			Sentinel: ErrInvalidHeaders,
 			Part:     PartHeaders,
@@ -60,17 +72,12 @@ func validateBody(
 		return nil
 	}
 
-	rawBody, err := readAndRestoreBody(body, limits.MaxBodyBytes)
-	if err != nil {
-		return err
-	}
-
 	lowerCT := strings.ToLower(contentType)
 	switch {
 	case strings.HasPrefix(lowerCT, "multipart/"):
-		return validateMultipartBody(addr, addrStr, mtSpec, contentType, rawCT, rawBody, parsedForm, sv, limits)
+		return validateMultipartBody(addr, addrStr, mtSpec, bodyRequired, contentType, rawCT, rawBody, parsedForm, sv, limits)
 	case lowerCT == "application/x-www-form-urlencoded":
-		return validateFormUrlencodedBody(addr, addrStr, mtSpec, contentType, rawBody, sv, limits)
+		return validateFormUrlencodedBody(addr, addrStr, mtSpec, bodyRequired, contentType, rawBody, sv, limits)
 	default:
 		return validateUnipartBody(addr, addrStr, mtSpec, contentType, rawBody, sv, limits)
 	}
@@ -81,28 +88,36 @@ func extractBaseContentType(raw string) string {
 	return strings.TrimSpace(base)
 }
 
-// matchMediaTypeSpec matches type/subtype > type/* > */* per RFC 7231.
+// matchMediaTypeSpec matches type/subtype > type/* > */* per RFC 7231 after
+// normalizing all media type keys to lowercase so a differently cased exact
+// match always takes precedence over any wildcard.
 func matchMediaTypeSpec(specs map[string]*MediaType, contentType string) *MediaType {
-	typePart, _, ok := strings.Cut(contentType, "/")
-	if !ok {
+	lowerCT := strings.ToLower(strings.TrimSpace(contentType))
+	typePart, _, ok := strings.Cut(lowerCT, "/")
+	if !ok || typePart == "" {
 		return nil
 	}
+	normalized := make(map[string]*MediaType, len(specs))
+	keys := make([]string, 0, len(specs))
+	for k := range specs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		if _, exists := normalized[nk]; !exists {
+			normalized[nk] = specs[k]
+		}
+	}
+
 	candidates := []string{
-		contentType,
+		lowerCT,
 		typePart + "/*",
 		"*/*",
 	}
 	for _, cand := range candidates {
-		if mt, exists := specs[cand]; exists {
+		if mt, exists := normalized[cand]; exists {
 			return mt
-		}
-	}
-	// Case-insensitive fallback per RFC 7231 section 3.1.1.1.
-	for _, cand := range candidates {
-		for k, mt := range specs {
-			if strings.EqualFold(k, cand) {
-				return mt
-			}
 		}
 	}
 	return nil
@@ -176,6 +191,7 @@ func validateFormUrlencodedBody(
 	addr OperationAddress,
 	addrStr string,
 	mtSpec *MediaType,
+	bodyRequired bool,
 	contentType string,
 	rawBody []byte,
 	sv *SchemaValidator,
@@ -185,9 +201,27 @@ func validateFormUrlencodedBody(
 	if !schemaHasType(schema, "object") {
 		return newTypeMismatch([]string{"object"}, strings.Join(schema.Types, ","))
 	}
+	if bodyRequired && len(rawBody) == 0 {
+		return &ValidationError{
+			Sentinel:    ErrInvalidBody,
+			Part:        PartBody,
+			Address:     addr,
+			ContentType: contentType,
+			Message:     fmt.Sprintf(`Required body is empty for content-type "%s" for %s`, contentType, addrStr),
+		}
+	}
 
 	parsed, err := parsePHPQuery(string(rawBody), limits)
 	if err != nil {
+		if errors.Is(err, errMalformedPercentEncoding) {
+			return &ValidationError{
+				Sentinel:    ErrInvalidBody,
+				Part:        PartBody,
+				Address:     addr,
+				ContentType: contentType,
+				Message:     fmt.Sprintf(`Malformed percent-encoding in form body for %s`, addrStr),
+			}
+		}
 		return err
 	}
 	deserialized, err := deserializeBodyProperties(parsed, schema, limits)
@@ -233,6 +267,7 @@ func validateMultipartBody(
 	addr OperationAddress,
 	addrStr string,
 	mtSpec *MediaType,
+	bodyRequired bool,
 	contentType string,
 	rawContentType string,
 	rawBody []byte,
@@ -247,7 +282,44 @@ func validateMultipartBody(
 
 	if len(rawBody) == 0 {
 		if parsedForm != nil {
-			return validateParsedMultipartForm(addr, addrStr, contentType, parsedForm, schema, sv, limits)
+			return validateParsedMultipartForm(addr, addrStr, mtSpec, contentType, parsedForm, schema, sv, limits)
+		}
+		// Empty raw multipart body without a parsed form: still validate the
+		// boundary, reject if requestBody.required is true, and validate an
+		// empty object against the schema so required properties fail closed.
+		_, params, err := mime.ParseMediaType(rawContentType)
+		if err != nil || params["boundary"] == "" {
+			return &ValidationError{
+				Sentinel:    ErrInvalidBody,
+				Part:        PartBody,
+				Address:     addr,
+				ContentType: contentType,
+				Message:     fmt.Sprintf(`Invalid multipart boundary for content-type "%s" for %s`, contentType, addrStr),
+				Cause:       err,
+			}
+		}
+		if bodyRequired {
+			return &ValidationError{
+				Sentinel:    ErrInvalidBody,
+				Part:        PartBody,
+				Address:     addr,
+				ContentType: contentType,
+				Message:     fmt.Sprintf(`Required body is empty for content-type "%s" for %s`, contentType, addrStr),
+			}
+		}
+		if err := sv.Validate(map[string]any{}, schema); err != nil {
+			var se *SchemaError
+			if errors.As(err, &se) {
+				return &ValidationError{
+					Sentinel:    ErrInvalidBody,
+					Part:        PartBody,
+					Address:     addr,
+					ContentType: contentType,
+					Message:     fmt.Sprintf(`Body does not match schema for content-type "%s" for %s`, contentType, addrStr),
+					Cause:       se,
+				}
+			}
+			return err
 		}
 		return nil
 	}
@@ -265,9 +337,8 @@ func validateMultipartBody(
 	}
 
 	mr := multipart.NewReader(bytes.NewReader(rawBody), params["boundary"])
-	var parts []parsedMultipartPart
 	partsByName := make(map[string][]parsedMultipartPart)
-	multipartData := make(map[string]any)
+	rawPartVals := make(map[string][]any)
 	var totalBytes int64
 
 	for i := 0; ; i++ {
@@ -281,7 +352,7 @@ func validateMultipartBody(
 				Part:        PartBody,
 				Address:     addr,
 				ContentType: contentType,
-				Message:     fmt.Sprintf(`Failed to parse multipart body for %s: %v`, addrStr, err),
+				Message:     fmt.Sprintf(`Failed to parse multipart body for %s`, addrStr),
 				Cause:       err,
 			}
 		}
@@ -299,7 +370,7 @@ func validateMultipartBody(
 				Part:        PartBody,
 				Address:     addr,
 				ContentType: contentType,
-				Message:     fmt.Sprintf(`Failed to read multipart part for %s: %v`, addrStr, readErr),
+				Message:     fmt.Sprintf(`Failed to read multipart part for %s`, addrStr),
 				Cause:       readErr,
 			}
 		}
@@ -314,7 +385,6 @@ func validateMultipartBody(
 			headers: p.Header,
 			body:    partBytes,
 		}
-		parts = append(parts, pm)
 		if name != "" {
 			partsByName[name] = append(partsByName[name], pm)
 		}
@@ -346,9 +416,19 @@ func validateMultipartBody(
 		if key == "" {
 			key = fmt.Sprintf("____%d", i)
 		}
-		multipartData[key] = partVal
+		rawPartVals[key] = append(rawPartVals[key], partVal)
 	}
-	_ = parts
+
+	// Preserve duplicate named parts as slices rather than silently overwriting
+	// earlier parts.
+	multipartData := make(map[string]any, len(rawPartVals))
+	for k, vals := range rawPartVals {
+		if len(vals) == 1 {
+			multipartData[k] = vals[0]
+		} else {
+			multipartData[k] = vals
+		}
+	}
 
 	deserialized, err := deserializeBodyProperties(multipartData, schema, limits)
 	if err != nil {
@@ -381,7 +461,18 @@ func validateMultipartBody(
 		return err
 	}
 
-	// Validate encoding content types and part headers in deterministic order.
+	return validateMultipartEncoding(addr, addrStr, mtSpec, schema, partsByName, sv, limits)
+}
+
+func validateMultipartEncoding(
+	addr OperationAddress,
+	addrStr string,
+	mtSpec *MediaType,
+	schema *Schema,
+	partsByName map[string][]parsedMultipartPart,
+	sv *SchemaValidator,
+	limits Limits,
+) error {
 	encNames := make([]string, 0, len(mtSpec.Encoding))
 	for name := range mtSpec.Encoding {
 		encNames = append(encNames, name)
@@ -436,48 +527,49 @@ func validateMultipartBody(
 				if err != nil {
 					return err
 				}
-				hv := vals[0]
-				deser, err := sp.Deserialize(hv)
-				if err != nil {
-					var se *SchemaError
-					if errors.As(err, &se) {
-						return &ValidationError{
-							Sentinel: ErrInvalidHeaders,
-							Part:     PartHeaders,
-							Address:  addr,
-							PartName: partName,
-							Header:   headerName,
-							Message:  fmt.Sprintf(`Value "%s" for header "%s" of part "%s" is invalid for %s`, hv, headerName, partName, addrStr),
-							Cause:    se,
+				for _, hv := range vals {
+					deser, err := sp.Deserialize(hv)
+					if err != nil {
+						var se *SchemaError
+						if errors.As(err, &se) {
+							return &ValidationError{
+								Sentinel: ErrInvalidHeaders,
+								Part:     PartHeaders,
+								Address:  addr,
+								PartName: partName,
+								Header:   headerName,
+								Message:  fmt.Sprintf(`Invalid value for header "%s" of part "%s" for %s`, headerName, partName, addrStr),
+								Cause:    se,
+							}
 						}
+						return err
 					}
-					return err
-				}
-				if err := sv.Validate(deser, sp.Schema()); err != nil {
-					var se *SchemaError
-					if errors.As(err, &se) {
-						return &ValidationError{
-							Sentinel: ErrInvalidHeaders,
-							Part:     PartHeaders,
-							Address:  addr,
-							PartName: partName,
-							Header:   headerName,
-							Message:  fmt.Sprintf(`Value "%s" for header "%s" of part "%s" is invalid for %s`, hv, headerName, partName, addrStr),
-							Cause:    se,
+					if err := sv.Validate(deser, sp.Schema()); err != nil {
+						var se *SchemaError
+						if errors.As(err, &se) {
+							return &ValidationError{
+								Sentinel: ErrInvalidHeaders,
+								Part:     PartHeaders,
+								Address:  addr,
+								PartName: partName,
+								Header:   headerName,
+								Message:  fmt.Sprintf(`Invalid value for header "%s" of part "%s" for %s`, headerName, partName, addrStr),
+								Cause:    se,
+							}
 						}
+						return err
 					}
-					return err
 				}
 			}
 		}
 	}
-
 	return nil
 }
 
 func validateParsedMultipartForm(
 	addr OperationAddress,
 	addrStr string,
+	mtSpec *MediaType,
 	contentType string,
 	form *multipart.Form,
 	schema *Schema,
@@ -485,14 +577,64 @@ func validateParsedMultipartForm(
 	limits Limits,
 ) error {
 	totalParts := 0
-	for _, vals := range form.Value {
-		totalParts += len(vals)
+	var totalBytes int64
+	for k, vals := range form.Value {
+		for _, v := range vals {
+			totalParts++
+			if totalParts > limits.MaxMultipartParts {
+				return fmt.Errorf("%w: multipart form exceeded MaxMultipartParts (%d)", ErrLimitExceeded, limits.MaxMultipartParts)
+			}
+			entrySize := int64(len(k)) + int64(len(v))
+			if entrySize > limits.MaxBodyBytes-totalBytes {
+				return fmt.Errorf("%w: multipart form exceeded MaxBodyBytes (%d)", ErrLimitExceeded, limits.MaxBodyBytes)
+			}
+			totalBytes += entrySize
+		}
 	}
-	for _, files := range form.File {
-		totalParts += len(files)
+	for k, files := range form.File {
+		for _, fh := range files {
+			totalParts++
+			if totalParts > limits.MaxMultipartParts {
+				return fmt.Errorf("%w: multipart form exceeded MaxMultipartParts (%d)", ErrLimitExceeded, limits.MaxMultipartParts)
+			}
+			if fh == nil {
+				continue
+			}
+			if fh.Size < 0 {
+				return fmt.Errorf("%w: multipart file header has negative size", ErrLimitExceeded)
+			}
+			entrySize := int64(len(k)) + fh.Size
+			if entrySize > limits.MaxBodyBytes-totalBytes {
+				return fmt.Errorf("%w: multipart form exceeded MaxBodyBytes (%d)", ErrLimitExceeded, limits.MaxBodyBytes)
+			}
+			totalBytes += entrySize
+		}
 	}
-	if totalParts > limits.MaxMultipartParts {
-		return fmt.Errorf("%w: multipart form exceeded MaxMultipartParts (%d)", ErrLimitExceeded, limits.MaxMultipartParts)
+
+	// Pre-parsed multipart.Form drops MIME headers for Value fields. Fail closed
+	// when encoding rules require checking headers or contentType on Value parts.
+	if len(mtSpec.Encoding) > 0 {
+		encNames := make([]string, 0, len(mtSpec.Encoding))
+		for name := range mtSpec.Encoding {
+			encNames = append(encNames, name)
+		}
+		sort.Strings(encNames)
+		for _, partName := range encNames {
+			enc := mtSpec.Encoding[partName]
+			if enc == nil {
+				continue
+			}
+			if _, inVal := form.Value[partName]; inVal {
+				return &ValidationError{
+					Sentinel:    ErrInvalidBody,
+					Part:        PartBody,
+					Address:     addr,
+					ContentType: contentType,
+					PartName:    partName,
+					Message:     fmt.Sprintf(`Pre-parsed multipart form cannot verify encoding rules for value part "%s" for %s`, partName, addrStr),
+				}
+			}
+		}
 	}
 
 	body := make(map[string]any, len(form.Value)+len(form.File))
@@ -507,19 +649,57 @@ func validateParsedMultipartForm(
 			body[k] = arr
 		}
 	}
+
+	partsByName := make(map[string][]parsedMultipartPart)
+	var openedFileBytes int64
 	for k, files := range form.File {
-		if len(files) == 1 {
-			body[k] = "~~~binary~~~"
-		} else if len(files) > 1 {
-			arr := make([]any, len(files))
-			for i := range files {
-				arr[i] = "~~~binary~~~"
+		vals := make([]any, 0, len(files))
+		for _, fh := range files {
+			if fh == nil {
+				vals = append(vals, "")
+				continue
 			}
-			body[k] = arr
+			var fileVal any = "~~~binary~~~"
+			if f, err := fh.Open(); err == nil {
+				remaining := limits.MaxBodyBytes - openedFileBytes
+				if remaining < 0 {
+					_ = f.Close()
+					return fmt.Errorf("%w: multipart form files exceeded MaxBodyBytes (%d)", ErrLimitExceeded, limits.MaxBodyBytes)
+				}
+				data, readErr := io.ReadAll(io.LimitReader(f, remaining+1))
+				_ = f.Close()
+				if readErr != nil {
+					return &ValidationError{
+						Sentinel:    ErrInvalidBody,
+						Part:        PartBody,
+						Address:     addr,
+						ContentType: contentType,
+						PartName:    k,
+						Message:     fmt.Sprintf(`Failed to read uploaded file part "%s" for %s`, k, addrStr),
+						Cause:       readErr,
+					}
+				}
+				openedFileBytes += int64(len(data))
+				if openedFileBytes > limits.MaxBodyBytes {
+					return fmt.Errorf("%w: multipart form files exceeded MaxBodyBytes (%d)", ErrLimitExceeded, limits.MaxBodyBytes)
+				}
+				fileVal = string(data)
+			}
+			vals = append(vals, fileVal)
+			partsByName[k] = append(partsByName[k], parsedMultipartPart{
+				name:    k,
+				headers: fh.Header,
+			})
+		}
+		if len(vals) == 1 {
+			body[k] = vals[0]
+		} else if len(vals) > 1 {
+			body[k] = vals
 		}
 	}
 
-	if err := sv.Validate(body, schema); err != nil {
+	deserialized, err := deserializeBodyProperties(body, schema, limits)
+	if err != nil {
 		var se *SchemaError
 		if errors.As(err, &se) {
 			return &ValidationError{
@@ -533,7 +713,23 @@ func validateParsedMultipartForm(
 		}
 		return err
 	}
-	return nil
+
+	if err := sv.Validate(deserialized, schema); err != nil {
+		var se *SchemaError
+		if errors.As(err, &se) {
+			return &ValidationError{
+				Sentinel:    ErrInvalidBody,
+				Part:        PartBody,
+				Address:     addr,
+				ContentType: contentType,
+				Message:     fmt.Sprintf(`Body does not match schema for content-type "%s" for %s`, contentType, addrStr),
+				Cause:       se,
+			}
+		}
+		return err
+	}
+
+	return validateMultipartEncoding(addr, addrStr, mtSpec, schema, partsByName, sv, limits)
 }
 
 func deserializeBodyProperties(body map[string]any, schema *Schema, limits Limits) (map[string]any, error) {

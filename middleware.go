@@ -88,7 +88,7 @@ func (m *ValidationMiddleware) Handler(next http.Handler) http.Handler {
 			matched = addr
 			hasOp = true
 		} else if m.validateResponses && m.responseValidator != nil {
-			matches := NewPathFinder(m.responseValidator.Document(), r.URL.String(), r.Method).Search()
+			matches := NewPathFinder(m.responseValidator.Document(), r.URL.String(), r.Method).searchDetailed()
 			if len(matches) == 0 {
 				m.onError(w, r, wrapRequestMiddlewareError(OperationAddress{Path: r.URL.Path, Method: r.Method}, &ValidationError{
 					Sentinel: ErrNoOperation,
@@ -98,7 +98,22 @@ func (m *ValidationMiddleware) Handler(next http.Handler) http.Handler {
 				}))
 				return
 			}
-			matched = matches[0]
+			var resolved matchedOperation
+			if len(matches) == 1 {
+				resolved = matches[0]
+			} else {
+				sv := m.requestValidator
+				if sv == nil {
+					sv = NewServerRequestValidator(m.responseValidator.Document(), m.responseValidator.limits, m.responseValidator.formats)
+				}
+				var err error
+				resolved, err = sv.resolveUniqueOperation(matches, r.URL.String())
+				if err != nil {
+					m.onError(w, r, wrapRequestMiddlewareError(OperationAddress{Path: r.URL.Path, Method: r.Method}, err))
+					return
+				}
+			}
+			matched = resolved.addr
 			hasOp = true
 		}
 

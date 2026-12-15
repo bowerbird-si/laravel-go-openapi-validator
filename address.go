@@ -2,6 +2,7 @@ package openapivalidator
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -79,34 +80,50 @@ func IsPathMatchesSpec(specPath, path string) bool {
 }
 
 // ParseParams extracts `{param}` values from a concrete URL or path according to
-// a's template. Returns [ErrInvalidSchema] if braces in a.Path are unbalanced,
-// or [ErrInvalidPath] if rawURL does not match the template.
+// a's template using a full-path anchored match. Returns [ErrInvalidSchema] if
+// braces in a.Path are unbalanced, or [ErrInvalidPath] if rawURL does not match
+// the template.
 //
 // PHP equivalent: OperationAddress::parseParams.
 func (a OperationAddress) ParseParams(rawURL string) (map[string]string, error) {
-	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
-		rawURL = rawURL[:idx]
-	}
+	return a.parseParamsWithServerPrefix(rawURL, "")
+}
 
-	re, paramNames, err := buildParamPattern(a.Path)
+// parseParamsWithServerPrefix extracts operation `{param}` values from rawURL
+// while matching an optional server base path prefix (which may itself contain
+// server variables like `{version}`) in a single full-path anchored match.
+func (a OperationAddress) parseParamsWithServerPrefix(rawURL, serverBasePath string) (map[string]string, error) {
+	targetPath := extractURIPath(rawURL)
+
+	re, paramNames, err := buildAnchoredParamPattern(serverBasePath, a.Path)
 	if err != nil {
 		return nil, err
 	}
 
-	matches := re.FindStringSubmatch(rawURL)
+	matches := re.FindStringSubmatch(targetPath)
 	if matches == nil {
 		return nil, &ValidationError{
 			Sentinel: ErrInvalidPath,
 			Part:     PartPath,
 			Address:  a,
-			Message:  fmt.Sprintf("Unable to parse '%s' against the pattern '%s' for %s", rawURL, a.Path, a),
+			Message:  fmt.Sprintf("Unable to parse path against the pattern '%s' for %s", a.Path, a),
 		}
 	}
 
 	parsed := make(map[string]string, len(paramNames))
 	for i, name := range paramNames {
 		if i+1 < len(matches) {
-			parsed[name] = matches[i+1]
+			unescaped, err := url.PathUnescape(matches[i+1])
+			if err != nil {
+				return nil, &ValidationError{
+					Sentinel:  ErrInvalidPath,
+					Part:      PartPath,
+					Address:   a,
+					Parameter: name,
+					Message:   fmt.Sprintf(`Malformed percent-encoding for path parameter "%s" for %s`, name, a),
+				}
+			}
+			parsed[name] = unescaped
 		}
 	}
 	return parsed, nil
@@ -128,7 +145,7 @@ func buildMatchPattern(specPath string, anchorStart bool) (*regexp.Regexp, error
 	return regexp.Compile(sb.String())
 }
 
-func buildParamPattern(tmpl string) (*regexp.Regexp, []string, error) {
+func buildAnchoredParamPattern(serverBasePath, tmpl string) (*regexp.Regexp, []string, error) {
 	var (
 		sb         strings.Builder
 		paramNames []string
@@ -136,8 +153,28 @@ func buildParamPattern(tmpl string) (*regexp.Regexp, []string, error) {
 		paramStart int
 	)
 
-	for i := 0; i < len(tmpl); i++ {
-		switch tmpl[i] {
+	sb.WriteByte('^')
+
+	// Emit optional server base prefix (non-capturing for server template vars).
+	base := strings.TrimRight(serverBasePath, "/")
+	if base != "" {
+		last := 0
+		for _, loc := range pathPlaceholderRe.FindAllStringIndex(base, -1) {
+			sb.WriteString(regexp.QuoteMeta(base[last:loc[0]]))
+			sb.WriteString(`[^/]+`)
+			last = loc[1]
+		}
+		sb.WriteString(regexp.QuoteMeta(base[last:]))
+	}
+
+	// Ensure leading slash before relative operation path when server base is present.
+	opTmpl := tmpl
+	if base != "" && !strings.HasPrefix(opTmpl, "/") {
+		sb.WriteByte('/')
+	}
+
+	for i := 0; i < len(opTmpl); i++ {
+		switch opTmpl[i] {
 		case '{':
 			if inParam {
 				return nil, nil, newInvalidSchemaError(fmt.Sprintf("Braces in path '%s' are not balanced.", tmpl), nil)
@@ -148,7 +185,7 @@ func buildParamPattern(tmpl string) (*regexp.Regexp, []string, error) {
 			if !inParam {
 				return nil, nil, newInvalidSchemaError(fmt.Sprintf("Braces in path '%s' are not balanced.", tmpl), nil)
 			}
-			name := tmpl[paramStart:i]
+			name := opTmpl[paramStart:i]
 			if name == "" {
 				return nil, nil, newInvalidSchemaError(fmt.Sprintf("Braces in path '%s' are not balanced.", tmpl), nil)
 			}
@@ -157,7 +194,7 @@ func buildParamPattern(tmpl string) (*regexp.Regexp, []string, error) {
 			inParam = false
 		default:
 			if !inParam {
-				sb.WriteString(regexp.QuoteMeta(tmpl[i : i+1]))
+				sb.WriteString(regexp.QuoteMeta(opTmpl[i : i+1]))
 			}
 		}
 	}
@@ -165,6 +202,8 @@ func buildParamPattern(tmpl string) (*regexp.Regexp, []string, error) {
 	if inParam {
 		return nil, nil, newInvalidSchemaError(fmt.Sprintf("Braces in path '%s' are not balanced.", tmpl), nil)
 	}
+
+	sb.WriteString(`/?$`)
 
 	re, err := regexp.Compile(sb.String())
 	if err != nil {

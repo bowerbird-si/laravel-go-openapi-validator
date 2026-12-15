@@ -1,6 +1,7 @@
 package laravelopenapivalidator_test
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -233,4 +234,113 @@ func TestConfigValidationRejectsMissingSourceAndInvalidLimits(t *testing.T) {
 	if _, err := laravelopenapivalidator.FromBuilderDocument(nil); err == nil {
 		t.Fatal("expected ErrNilDocument for nil builder document")
 	}
+}
+
+func TestLaravelResponseValidationFailsClosedOnStreamsFilesAndSnapshotsBufferedResponses(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	sampleFile := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(sampleFile, []byte("synthetic file content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	specPath := filepath.Join(dir, "spec.yaml")
+	if err := os.WriteFile(specPath, []byte(`
+openapi: "3.0.3"
+info:
+  title: Stream Guard API
+  version: "1.0.0"
+paths:
+  /api/stream:
+    get:
+      responses:
+        "200":
+          description: OK
+          content:
+            text/plain:
+              schema:
+                type: string
+  /api/file:
+    get:
+      responses:
+        "200":
+          description: OK
+          content:
+            text/plain:
+              schema:
+                type: string
+  /api/download:
+    get:
+      responses:
+        "200":
+          description: OK
+  /api/nocontent:
+    delete:
+      responses:
+        "204":
+          description: No Content
+  /api/snapshot:
+    get:
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client := laraveltest.New(t, laravel.Options{
+		Packages: []laravel.Package{
+			laravelopenapivalidator.New(func(cfg *laravelopenapivalidator.Config) {
+				cfg.SpecPath = specPath
+				cfg.ValidateRequests = true
+				cfg.ValidateResponses = true
+			}),
+		},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Middleware(laravelopenapivalidator.Middleware()).Group(func(api *routing.Router) {
+					api.Get("/stream", func(*web.Request) *web.Response {
+						return web.Stream(func(w io.Writer) error {
+							_, err := w.Write([]byte("streamed-chunk"))
+							return err
+						})
+					})
+					api.Get("/file", func(*web.Request) *web.Response {
+						return web.File(sampleFile)
+					})
+					api.Get("/download", func(*web.Request) *web.Response {
+						return web.Download(sampleFile, "report.txt")
+					})
+					api.Delete("/nocontent", func(*web.Request) *web.Response {
+						return web.NoContent()
+					})
+					api.Get("/snapshot", func(*web.Request) *web.Response {
+						return web.JSON(map[string]any{"ok": true}).Then(func(_ *web.Request, res *web.Response) error {
+							// If a deferred hook ran after validation, it would mutate the response.
+							return nil
+						})
+					})
+				})
+			},
+		},
+	})
+
+	// Unbuffered stream, file, and download responses fail closed with 500.
+	client.Get("/api/stream").AssertStatus(http.StatusInternalServerError)
+	client.Get("/api/file").AssertStatus(http.StatusInternalServerError)
+	client.Get("/api/download").AssertStatus(http.StatusInternalServerError)
+
+	// Genuine bodiless 204 No Content response passes cleanly.
+	client.Delete("/api/nocontent").AssertNoContent()
+
+	// Buffered JSON response passes cleanly.
+	client.Get("/api/snapshot").AssertOK().AssertSee(`"ok":true`)
 }

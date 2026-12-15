@@ -331,11 +331,10 @@ func (e *SchemaError) hydrateBreadCrumb(bc *BreadCrumb) {
 	e.BreadCrumb = bc
 }
 
-func newKeywordMismatch(keyword string, data any, message string) *SchemaError {
+func newKeywordMismatch(keyword string, _ any, message string) *SchemaError {
 	return &SchemaError{
 		Kind:    SchemaErrorKeyword,
 		Keyword: keyword,
-		Data:    data,
 		Message: "Keyword validation failed: " + message,
 	}
 }
@@ -345,44 +344,39 @@ func newTypeMismatch(expected []string, data any) *SchemaError {
 		Kind:          SchemaErrorType,
 		Keyword:       "type",
 		ExpectedTypes: append([]string(nil), expected...),
-		Data:          data,
 		Message:       fmt.Sprintf("Value expected to be '%s', but '%s' given.", strings.Join(expected, ", "), phpTypeName(data)),
 	}
 }
 
-func newFormatMismatch(format string, data any, matchedType string) *SchemaError {
+func newFormatMismatch(format string, _ any, matchedType string) *SchemaError {
 	return &SchemaError{
 		Kind:    SchemaErrorFormat,
 		Keyword: "type",
 		Format:  format,
-		Data:    data,
-		Message: fmt.Sprintf("Value '%v' does not match format %s of type %s", data, format, matchedType),
+		Message: fmt.Sprintf("Value does not match format %s of type %s", format, matchedType),
 	}
 }
 
-func newContentTypeMismatch(contentType string, value string) *SchemaError {
+func newContentTypeMismatch(contentType string, _ string) *SchemaError {
 	return &SchemaError{
 		Kind:    SchemaErrorContentType,
-		Data:    value,
-		Message: fmt.Sprintf("Value '%s' does not match content-type %s", value, contentType),
+		Message: fmt.Sprintf("Value does not match content-type %s", contentType),
 	}
 }
 
-func newNotEnoughValidSchemas(keyword string, data any, inner []*SchemaError, message string) *SchemaError {
+func newNotEnoughValidSchemas(keyword string, _ any, inner []*SchemaError, message string) *SchemaError {
 	return &SchemaError{
 		Kind:    SchemaErrorNotEnough,
 		Keyword: keyword,
-		Data:    data,
 		Inner:   inner,
 		Message: "Keyword validation failed: " + message,
 	}
 }
 
-func newTooManyValidSchemas(keyword string, data any, validCount int, message string) *SchemaError {
+func newTooManyValidSchemas(keyword string, _ any, validCount int, message string) *SchemaError {
 	return &SchemaError{
 		Kind:       SchemaErrorTooMany,
 		Keyword:    keyword,
-		Data:       data,
 		ValidCount: validCount,
 		Message:    "Keyword validation failed: " + message,
 	}

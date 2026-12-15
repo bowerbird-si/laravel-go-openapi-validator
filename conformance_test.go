@@ -497,6 +497,18 @@ func runMiddlewareCase(t *testing.T, tc fixtureCase) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, buildHTTPRequest(t, in.Request))
 	assertFixtureOutcome(t, tc.Expected, nil, capturedErr)
+	if tc.Expected.Valid {
+		wantStatus := in.Response.Status
+		if wantStatus == 0 {
+			wantStatus = http.StatusOK
+		}
+		if rec.Code != wantStatus {
+			t.Fatalf("middleware valid response status = %d, want %d", rec.Code, wantStatus)
+		}
+		if rec.Body.String() != in.Response.Body {
+			t.Fatalf("middleware valid response body = %q, want %q", rec.Body.String(), in.Response.Body)
+		}
+	}
 }
 
 func runPathFinderCase(t *testing.T, tc fixtureCase) {
@@ -699,17 +711,60 @@ func assertFixtureOutcome(t *testing.T, want fixtureExpected, matched *openapiva
 
 func assertFixtureError(t *testing.T, want *fixtureErrorExpect, gotErr error) {
 	t.Helper()
+	assertFixtureErrorAt(t, want, gotErr, true, nil)
+}
+
+func assertFixtureErrorAt(t *testing.T, want *fixtureErrorExpect, gotErr error, isOuter bool, parentVE *openapivalidator.ValidationError) {
+	t.Helper()
 	if want == nil {
 		return
 	}
+
+	// Explicitly handle the two PHP intermediate parameter wrappers that Go
+	// represents directly on ValidationError (Parameter/Cookie + Message + Cause).
+	switch want.Class {
+	case "InvalidParameter":
+		if parentVE == nil || (parentVE.Parameter == "" && parentVE.Cookie == "") {
+			t.Fatalf("expected outer ValidationError with Parameter/Cookie set for PHP InvalidParameter, got %+v", parentVE)
+		}
+		if want.Cause != nil {
+			assertFixtureErrorAt(t, want.Cause, parentVE.Cause, false, parentVE)
+		}
+		return
+	case "RequiredParameterMissing":
+		if parentVE == nil || (parentVE.Parameter == "" && parentVE.Cookie == "") {
+			t.Fatalf("expected outer ValidationError with Parameter/Cookie set for PHP RequiredParameterMissing, got %+v", parentVE)
+		}
+		if !strings.Contains(parentVE.Message, "Missing required") {
+			t.Fatalf("expected missing required parameter message, got %q", parentVE.Message)
+		}
+		return
+	}
+
 	wantSentinel := sentinelForPHPClass(want.Class)
-	if wantSentinel != nil && !errors.Is(gotErr, wantSentinel) {
-		t.Fatalf("expected error matching %s (%v), got %T: %v", want.Class, wantSentinel, gotErr, gotErr)
+	if wantSentinel == nil {
+		t.Fatalf("unmapped PHP error class %q (got Go error %T: %v)", want.Class, gotErr, gotErr)
+	}
+
+	// Verify exact outer classification when checking the outermost expected error.
+	var ve *openapivalidator.ValidationError
+	if isOuter {
+		if errors.As(gotErr, &ve) {
+			if ve.Sentinel != wantSentinel {
+				t.Fatalf("outer ValidationError.Sentinel = %v, want %v (%s) (err=%v)", ve.Sentinel, wantSentinel, want.Class, gotErr)
+			}
+		} else if !errors.Is(gotErr, wantSentinel) {
+			t.Fatalf("outer error %T (%v) does not match %s (%v)", gotErr, gotErr, want.Class, wantSentinel)
+		}
+	} else {
+		if !errors.Is(gotErr, wantSentinel) {
+			t.Fatalf("expected error matching %s (%v), got %T: %v", want.Class, wantSentinel, gotErr, gotErr)
+		}
+		errors.As(gotErr, &ve)
 	}
 
 	if want.Class == "MultipleOperationsMismatchForRequest" && len(want.MatchedAddrs) > 0 {
-		var ve *openapivalidator.ValidationError
-		if !errors.As(gotErr, &ve) {
+		if ve == nil {
 			t.Fatalf("expected *ValidationError, got %T", gotErr)
 		}
 		if len(ve.MatchedAddresses) != len(want.MatchedAddrs) {
@@ -722,22 +777,26 @@ func assertFixtureError(t *testing.T, want *fixtureErrorExpect, gotErr error) {
 		}
 	}
 
-	// Check inner schema error details (keyword, format, breadcrumb) directly or through cause chain.
+	// Check inner schema error details (keyword, format, breadcrumb); require a
+	// *SchemaError whenever any schema-level expectation is declared.
 	checkSchemaExpect(t, want, gotErr)
 	if want.Cause != nil {
-		// Unwrap PHP InvalidParameter wrapper if present.
-		innerWant := want.Cause
-		if innerWant.Class == "InvalidParameter" && innerWant.Cause != nil {
-			innerWant = innerWant.Cause
+		nextErr := gotErr
+		if ve != nil && ve.Cause != nil {
+			nextErr = ve.Cause
 		}
-		assertFixtureError(t, innerWant, gotErr)
+		assertFixtureErrorAt(t, want.Cause, nextErr, false, ve)
 	}
 }
 
 func checkSchemaExpect(t *testing.T, want *fixtureErrorExpect, gotErr error) {
 	t.Helper()
+	expectsSchema := want.Keyword != "" || want.Format != "" || len(want.Breadcrumb) > 0
 	var se *openapivalidator.SchemaError
 	if !errors.As(gotErr, &se) {
+		if expectsSchema {
+			t.Fatalf("expected *SchemaError (keyword=%q format=%q breadcrumb=%v), got %T: %v", want.Keyword, want.Format, want.Breadcrumb, gotErr, gotErr)
+		}
 		return
 	}
 	if want.Keyword != "" && se.Keyword != want.Keyword {

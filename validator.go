@@ -48,7 +48,16 @@ func (c *MemoryCache) Get(key string) (*Document, bool) {
 	}
 	if !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
 		c.mu.Lock()
-		delete(c.entries, key)
+		// Re-check under write lock in case a concurrent Set refreshed key.
+		if cur, exists := c.entries[key]; exists {
+			if !cur.expiresAt.IsZero() && time.Now().After(cur.expiresAt) {
+				delete(c.entries, key)
+				c.mu.Unlock()
+				return nil, false
+			}
+			c.mu.Unlock()
+			return cur.doc, true
+		}
 		c.mu.Unlock()
 		return nil, false
 	}
@@ -120,7 +129,7 @@ func (b *ValidatorBuilder) FromYAML(yamlSpec string) *ValidatorBuilder {
 // bytes.
 func (b *ValidatorBuilder) FromYAMLBytes(yamlSpec []byte) *ValidatorBuilder {
 	b.kind = sourceYAML
-	b.raw = append([]byte(nil), yamlSpec...)
+	b.raw = yamlSpec
 	b.filePath = ""
 	b.doc = nil
 	return b
@@ -152,7 +161,7 @@ func (b *ValidatorBuilder) FromJSON(jsonSpec string) *ValidatorBuilder {
 // bytes.
 func (b *ValidatorBuilder) FromJSONBytes(jsonSpec []byte) *ValidatorBuilder {
 	b.kind = sourceJSON
-	b.raw = append([]byte(nil), jsonSpec...)
+	b.raw = jsonSpec
 	b.filePath = ""
 	b.doc = nil
 	return b
@@ -246,6 +255,9 @@ func (b *ValidatorBuilder) Document() (*Document, error) {
 		}
 		return b.doc, nil
 	}
+	if (b.kind == sourceYAML || b.kind == sourceJSON) && int64(len(b.raw)) > b.limits.MaxDocumentBytes {
+		return nil, fmt.Errorf("%w: document exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, b.limits.MaxDocumentBytes)
+	}
 
 	if b.cache != nil {
 		key, err := b.effectiveCacheKey()
@@ -267,23 +279,61 @@ func (b *ValidatorBuilder) Document() (*Document, error) {
 }
 
 func (b *ValidatorBuilder) effectiveCacheKey() (string, error) {
+	policyHash, err := b.cachePolicyFingerprint()
+	if err != nil {
+		return "", err
+	}
 	if b.cacheKey != "" {
-		return b.cacheKey, nil
+		return b.cacheKey + "|" + policyHash, nil
 	}
 	switch b.kind {
 	case sourceYAML, sourceJSON:
 		sum := sha256.Sum256(b.raw)
-		return "openapi_" + hex.EncodeToString(sum[:16]), nil
+		return "openapi_" + hex.EncodeToString(sum[:16]) + "|" + policyHash, nil
 	case sourceYAMLFile, sourceJSONFile:
 		abs, err := filepath.Abs(b.filePath)
 		if err != nil {
-			return "", newInvalidSchemaError(fmt.Sprintf("invalid file path %q: %v", b.filePath, err), err)
+			return "", newInvalidSchemaError("invalid OpenAPI spec file path", nil)
 		}
 		sum := sha256.Sum256([]byte(abs))
-		return "openapi_" + hex.EncodeToString(sum[:16]), nil
+		return "openapi_" + hex.EncodeToString(sum[:16]) + "|" + policyHash, nil
 	default:
 		return "", newInvalidSchemaError("cache key must be provided via OverrideCacheKey for non-cacheable sources", nil)
 	}
+}
+
+// cachePolicyFingerprint binds every cached document to its loader kind,
+// effective local-ref directory policy, and load-time resource limits so
+// builders sharing a cache cannot cross trust or policy boundaries.
+func (b *ValidatorBuilder) cachePolicyFingerprint() (string, error) {
+	effectiveRefDir := ""
+	if b.allowedRefDir != "" {
+		abs, err := filepath.Abs(b.allowedRefDir)
+		if err != nil {
+			return "", newInvalidSchemaError("invalid AllowedRefDir configuration", nil)
+		}
+		effectiveRefDir = abs
+	} else if b.kind == sourceYAMLFile || b.kind == sourceJSONFile {
+		abs, err := filepath.Abs(b.filePath)
+		if err != nil {
+			return "", newInvalidSchemaError("invalid OpenAPI spec file path", nil)
+		}
+		effectiveRefDir = filepath.Dir(abs)
+	}
+
+	policy := fmt.Sprintf(
+		"kind=%d|refdir=%s|doc=%d|ydepth=%d|ynodes=%d|rdepth=%d|rsteps=%d|sdepth=%d",
+		b.kind,
+		effectiveRefDir,
+		b.limits.MaxDocumentBytes,
+		b.limits.MaxYAMLDepth,
+		b.limits.MaxYAMLNodes,
+		b.limits.MaxRefDepth,
+		b.limits.MaxRefSteps,
+		b.limits.MaxSchemaDepth,
+	)
+	sum := sha256.Sum256([]byte(policy))
+	return hex.EncodeToString(sum[:16]), nil
 }
 
 func (b *ValidatorBuilder) loadUncached() (*Document, error) {
@@ -447,7 +497,7 @@ func (v *ServerRequestValidator) Validate(req *http.Request) (OperationAddress, 
 	path := req.URL.Path
 
 	finder := NewPathFinder(v.doc, rawURI, method)
-	matches := finder.Search()
+	matches := finder.searchDetailed()
 	if len(matches) == 0 {
 		return OperationAddress{}, &ValidationError{
 			Sentinel: ErrNoOperation,
@@ -457,36 +507,67 @@ func (v *ServerRequestValidator) Validate(req *http.Request) (OperationAddress, 
 		}
 	}
 
+	resolved, err := v.resolveUniqueOperation(matches, rawURI)
+	if err != nil {
+		return OperationAddress{}, err
+	}
+	if err := v.validateOperation(resolved.addr, resolved.serverBasePath, req, true); err != nil {
+		return OperationAddress{}, err
+	}
+	return resolved.addr, nil
+}
+
+// resolveUniqueOperation narrows multiple structurally matching operations to
+// one operation using path parameter schemas before any body, header, cookie,
+// query, or security checks run. Unresolved ambiguity or zero matches fail
+// closed with [ErrMultipleOperationsMismatch].
+func (v *ServerRequestValidator) resolveUniqueOperation(matches []matchedOperation, rawURI string) (matchedOperation, error) {
 	if len(matches) == 1 {
-		if err := v.validateOperation(matches[0], req, true); err != nil {
-			return OperationAddress{}, err
-		}
 		return matches[0], nil
 	}
 
-	for _, candidate := range matches {
-		err := v.validateOperation(candidate, req, true)
+	var matched []matchedOperation
+	for _, cand := range matches {
+		pathSpecs, err := v.finder.FindPathParams(cand.addr)
+		if err != nil {
+			if errors.Is(err, ErrInvalidSchema) || errors.Is(err, ErrLimitExceeded) {
+				return matchedOperation{}, err
+			}
+			continue
+		}
+		err = validatePathParams(cand.addr, pathSpecs, rawURI, cand.serverBasePath, v.sv, v.limits)
 		if err == nil {
-			return candidate, nil
+			matched = append(matched, cand)
+			continue
 		}
 		if errors.Is(err, ErrInvalidSchema) || errors.Is(err, ErrLimitExceeded) {
-			return OperationAddress{}, err
+			return matchedOperation{}, err
 		}
 	}
 
+	if len(matched) == 1 {
+		return matched[0], nil
+	}
+
+	addrs := make([]OperationAddress, len(matches))
 	parts := make([]string, len(matches))
 	for i, m := range matches {
-		parts[i] = fmt.Sprintf("[%s,%s]", m.Path, m.Method)
+		addrs[i] = m.addr
+		parts[i] = fmt.Sprintf("[%s,%s]", m.addr.Path, m.addr.Method)
 	}
-	return OperationAddress{}, &ValidationError{
+	msg := fmt.Sprintf("The given request matched these operations: %s. However, it matched not a single schema of theirs.", strings.Join(parts, ","))
+	if len(matched) > 1 {
+		msg = fmt.Sprintf("The given request ambiguously matched multiple operations: %s.", strings.Join(parts, ","))
+	}
+	return matchedOperation{}, &ValidationError{
 		Sentinel:         ErrMultipleOperationsMismatch,
 		Part:             PartRouting,
-		MatchedAddresses: matches,
-		Message:          fmt.Sprintf("The given request matched these operations: %s. However, it matched not a single schema of theirs.", strings.Join(parts, ",")),
+		MatchedAddresses: addrs,
+		Message:          msg,
 	}
 }
 
-func (v *ServerRequestValidator) validateOperation(addr OperationAddress, req *http.Request, checkSecurity bool) error {
+func (v *ServerRequestValidator) validateOperation(addr OperationAddress, serverBasePath string, req *http.Request, checkSecurity bool) error {
 	// Chain order matches PHP ServerRequestValidator:
 	// 1. Headers -> 2. Cookies -> 3. Body -> 4. Query -> 5. Path -> 6. Security
 	headerSpecs, err := v.finder.FindRequestHeaderSpecs(addr)
@@ -501,16 +582,18 @@ func (v *ServerRequestValidator) validateOperation(addr OperationAddress, req *h
 	if err != nil {
 		return err
 	}
-	if err := validateCookies(addr, cookieSpecs, parseCookieHeader(req.Header), v.sv, v.limits); err != nil {
+	if err := validateCookies(addr, cookieSpecs, req.Header, v.sv, v.limits); err != nil {
 		return err
 	}
 
-	bodySpecs, err := v.finder.FindRequestBodySpec(addr)
+	reqBodySpec, err := v.finder.FindRequestBodySpec(addr)
 	if err != nil {
 		return err
 	}
-	if err := validateBody(addr, addr.String(), bodySpecs, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
-		return err
+	if reqBodySpec != nil {
+		if err := validateBody(addr, addr.String(), reqBodySpec.Content, reqBodySpec.Required, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
+			return err
+		}
 	}
 
 	querySpecs, err := v.finder.FindQuerySpecs(addr)
@@ -525,7 +608,7 @@ func (v *ServerRequestValidator) validateOperation(addr OperationAddress, req *h
 	if err != nil {
 		return err
 	}
-	if err := validatePathParams(addr, pathSpecs, req.URL.Path, v.sv, v.limits); err != nil {
+	if err := validatePathParams(addr, pathSpecs, req.URL.String(), serverBasePath, v.sv, v.limits); err != nil {
 		return err
 	}
 
@@ -571,7 +654,7 @@ func (v *RequestValidator) Validate(req *http.Request) (OperationAddress, error)
 	path := req.URL.Path
 
 	finder := NewPathFinder(v.inner.doc, rawURI, method)
-	matches := finder.Search()
+	matches := finder.searchDetailed()
 	if len(matches) == 0 {
 		if len(finder.PathMatches()) > 0 {
 			return OperationAddress{}, &ValidationError{
@@ -589,33 +672,14 @@ func (v *RequestValidator) Validate(req *http.Request) (OperationAddress, error)
 		}
 	}
 
-	if len(matches) == 1 {
-		if err := v.inner.validateOperation(matches[0], req, false); err != nil {
-			return OperationAddress{}, err
-		}
-		return matches[0], nil
+	resolved, err := v.inner.resolveUniqueOperation(matches, rawURI)
+	if err != nil {
+		return OperationAddress{}, err
 	}
-
-	for _, candidate := range matches {
-		err := v.inner.validateOperation(candidate, req, false)
-		if err == nil {
-			return candidate, nil
-		}
-		if errors.Is(err, ErrInvalidSchema) || errors.Is(err, ErrLimitExceeded) {
-			return OperationAddress{}, err
-		}
+	if err := v.inner.validateOperation(resolved.addr, resolved.serverBasePath, req, false); err != nil {
+		return OperationAddress{}, err
 	}
-
-	parts := make([]string, len(matches))
-	for i, m := range matches {
-		parts[i] = fmt.Sprintf("[%s,%s]", m.Path, m.Method)
-	}
-	return OperationAddress{}, &ValidationError{
-		Sentinel:         ErrMultipleOperationsMismatch,
-		Part:             PartRouting,
-		MatchedAddresses: matches,
-		Message:          fmt.Sprintf("The given request matched these operations: %s. However, it matched not a single schema of theirs.", strings.Join(parts, ",")),
-	}
+	return resolved.addr, nil
 }
 
 // RoutedRequestValidator validates an incoming request against a known
@@ -646,7 +710,8 @@ func (v *RoutedRequestValidator) Validate(addr OperationAddress, req *http.Reque
 		return newInvalidSchemaError("http.Request or Request.URL is nil", nil)
 	}
 	addr.Method = strings.ToLower(addr.Method)
-	return v.inner.validateOperation(addr, req, true)
+	serverBase := v.inner.finder.findMatchingServerBase(addr, req.URL.String())
+	return v.inner.validateOperation(addr, serverBase, req, true)
 }
 
 // ResponseValidator validates HTTP responses against an OpenAPI operation's
@@ -701,7 +766,7 @@ func (v *ResponseValidator) Validate(opAddr OperationAddress, resp *http.Respons
 	if err := validateResponseHeaders(respAddr.OperationAddress, respAddr.String(), respSpec.Headers, resp.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	return validateBody(respAddr.OperationAddress, respAddr.String(), respSpec.Content, resp.Header, &resp.Body, nil, v.sv, v.limits)
+	return validateBody(respAddr.OperationAddress, respAddr.String(), respSpec.Content, true, resp.Header, &resp.Body, nil, v.sv, v.limits)
 }
 
 // CallbackRequestValidator validates an HTTP request sent to an OpenAPI
@@ -756,15 +821,17 @@ func (v *CallbackRequestValidator) Validate(cbAddr CallbackAddress, req *http.Re
 	if err != nil {
 		return err
 	}
-	if err := validateCookies(cbAddr.OperationAddress, cookieSpecs, parseCookieHeader(req.Header), v.sv, v.limits); err != nil {
+	if err := validateCookies(cbAddr.OperationAddress, cookieSpecs, req.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	bodySpecs, err := v.finder.FindCallbackRequestBodySpec(cbAddr)
+	reqBodySpec, err := v.finder.FindCallbackRequestBodySpec(cbAddr)
 	if err != nil {
 		return err
 	}
-	if err := validateBody(cbAddr.OperationAddress, cbAddr.String(), bodySpecs, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
-		return err
+	if reqBodySpec != nil {
+		if err := validateBody(cbAddr.OperationAddress, cbAddr.String(), reqBodySpec.Content, reqBodySpec.Required, req.Header, &req.Body, req.MultipartForm, v.sv, v.limits); err != nil {
+			return err
+		}
 	}
 	querySpecs, err := v.finder.FindCallbackParams(cbAddr, "query")
 	if err != nil {
@@ -822,5 +889,5 @@ func (v *CallbackResponseValidator) Validate(cbAddr CallbackAddress, resp *http.
 	if err := validateResponseHeaders(addr.OperationAddress, addr.String(), respSpec.Headers, resp.Header, v.sv, v.limits); err != nil {
 		return err
 	}
-	return validateBody(addr.OperationAddress, addr.String(), respSpec.Content, resp.Header, &resp.Body, nil, v.sv, v.limits)
+	return validateBody(addr.OperationAddress, addr.String(), respSpec.Content, true, resp.Header, &resp.Body, nil, v.sv, v.limits)
 }

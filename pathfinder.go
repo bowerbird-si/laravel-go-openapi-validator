@@ -10,6 +10,12 @@ import (
 	uri "github.com/bowerbird-si/laravel-go-uri"
 )
 
+type matchedOperation struct {
+	addr           OperationAddress
+	serverBasePath string
+	relativePath   string
+}
+
 // PathFinder resolves candidate OpenAPI operations matching a request URI and
 // HTTP method, taking server base paths, templated paths, and static-path
 // prioritization into account.
@@ -19,7 +25,7 @@ type PathFinder struct {
 	doc          *Document
 	path         string
 	method       string
-	searchResult []OperationAddress
+	searchResult []matchedOperation
 	searched     bool
 }
 
@@ -91,6 +97,15 @@ func (f *PathFinder) PathMatches() []*PathItem {
 //
 // PHP equivalent: PathFinder::search.
 func (f *PathFinder) Search() []OperationAddress {
+	matches := f.searchDetailed()
+	out := make([]OperationAddress, len(matches))
+	for i, m := range matches {
+		out[i] = m.addr
+	}
+	return out
+}
+
+func (f *PathFinder) searchDetailed() []matchedOperation {
 	if f == nil || f.doc == nil {
 		return nil
 	}
@@ -98,25 +113,44 @@ func (f *PathFinder) Search() []OperationAddress {
 		f.searchResult = f.doSearch()
 		f.searched = true
 	}
-	out := make([]OperationAddress, len(f.searchResult))
+	out := make([]matchedOperation, len(f.searchResult))
 	copy(out, f.searchResult)
 	return out
 }
 
-func (f *PathFinder) doSearch() []OperationAddress {
+func (f *PathFinder) doSearch() []matchedOperation {
 	candidates := f.searchForCandidates()
-	var matched []OperationAddress
+	var matched []matchedOperation
 	for _, addr := range candidates {
 		servers := f.findServersForOperation(addr)
 		for _, srv := range servers {
 			candidatePath := composeFullOperationPath(srv, addr)
 			if IsPathMatchesSpec(candidatePath, f.path) {
-				matched = append(matched, addr)
+				serverBase := strings.TrimRight(extractURIPath(srv.URL), "/")
+				relPath := stripServerBasePath(f.path, serverBase)
+				matched = append(matched, matchedOperation{
+					addr:           addr,
+					serverBasePath: serverBase,
+					relativePath:   relPath,
+				})
 				break
 			}
 		}
 	}
 	return f.prioritizeStaticPaths(matched)
+}
+
+func stripServerBasePath(fullPath, serverBase string) string {
+	base := strings.TrimRight(serverBase, "/")
+	if base == "" {
+		return fullPath
+	}
+	baseParts := strings.Split(strings.Trim(base, "/"), "/")
+	fullParts := strings.Split(strings.Trim(fullPath, "/"), "/")
+	if len(fullParts) <= len(baseParts) {
+		return "/"
+	}
+	return "/" + strings.Join(fullParts[len(baseParts):], "/")
 }
 
 func (f *PathFinder) searchForCandidates() []OperationAddress {
@@ -167,13 +201,13 @@ func composeFullOperationPath(server Server, addr OperationAddress) string {
 	return base + "/" + rel
 }
 
-func (f *PathFinder) prioritizeStaticPaths(paths []OperationAddress) []OperationAddress {
+func (f *PathFinder) prioritizeStaticPaths(paths []matchedOperation) []matchedOperation {
 	if len(paths) <= 1 {
 		return paths
 	}
 	sort.SliceStable(paths, func(i, j int) bool {
-		aHas := paths[i].HasPlaceholders()
-		bHas := paths[j].HasPlaceholders()
+		aHas := paths[i].addr.HasPlaceholders()
+		bHas := paths[j].addr.HasPlaceholders()
 		if !aHas && bHas {
 			return true
 		}
@@ -182,17 +216,28 @@ func (f *PathFinder) prioritizeStaticPaths(paths []OperationAddress) []Operation
 	return f.attemptNarrowDown(paths)
 }
 
-func (f *PathFinder) attemptNarrowDown(paths []OperationAddress) []OperationAddress {
+func (f *PathFinder) attemptNarrowDown(paths []matchedOperation) []matchedOperation {
 	if len(paths) <= 1 {
 		return paths
 	}
-	partCounts := make(map[int]struct{}, len(paths)+1)
+	// If any static candidate (zero placeholders) matched, drop all
+	// parameterized candidates so a static route never competes with a wildcard.
+	var statics []matchedOperation
+	for _, p := range paths {
+		if !p.addr.HasPlaceholders() {
+			statics = append(statics, p)
+		}
+	}
+	if len(statics) > 0 {
+		return statics
+	}
+
+	partCounts := make(map[int]struct{}, len(paths))
 	placeholderCounts := make(map[int]struct{}, len(paths))
 	for _, p := range paths {
-		partCounts[countPathParts(p.Path)] = struct{}{}
-		placeholderCounts[p.CountPlaceholders()] = struct{}{}
+		partCounts[countPathParts(p.addr.Path)] = struct{}{}
+		placeholderCounts[p.addr.CountPlaceholders()] = struct{}{}
 	}
-	partCounts[countPathParts(f.path)] = struct{}{}
 
 	if len(partCounts) == 1 && len(placeholderCounts) > 1 {
 		return f.filterToHighestExactMatchingParts(paths)
@@ -200,14 +245,14 @@ func (f *PathFinder) attemptNarrowDown(paths []OperationAddress) []OperationAddr
 	return paths
 }
 
-func (f *PathFinder) filterToHighestExactMatchingParts(paths []OperationAddress) []OperationAddress {
+func (f *PathFinder) filterToHighestExactMatchingParts(paths []matchedOperation) []matchedOperation {
 	bestScore := -1
-	var best []OperationAddress
+	var best []matchedOperation
 	for _, cand := range paths {
-		score := cand.CountExactMatchParts(f.path)
+		score := cand.addr.CountExactMatchParts(cand.relativePath)
 		if score > bestScore {
 			bestScore = score
-			best = []OperationAddress{cand}
+			best = []matchedOperation{cand}
 		} else if score == bestScore {
 			best = append(best, cand)
 		}
@@ -447,28 +492,41 @@ func (s *SpecFinder) FindSecuritySchemes() map[string]*SecurityScheme {
 	return s.doc.Components.SecuritySchemes
 }
 
-// FindRequestBodySpec returns the request body media types for addr.
+// FindRequestBodySpec returns the [*RequestBody] specification (including
+// Required and Content) for addr, or nil if the operation defines no request
+// body.
 //
 // PHP equivalent: SpecFinder::findBodySpec for request addresses.
-func (s *SpecFinder) FindRequestBodySpec(addr OperationAddress) (map[string]*MediaType, error) {
+func (s *SpecFinder) FindRequestBodySpec(addr OperationAddress) (*RequestBody, error) {
 	op, err := s.FindOperationSpec(addr)
 	if err != nil {
 		return nil, err
 	}
-	if op.RequestBody == nil {
-		return nil, nil
-	}
-	return op.RequestBody.Content, nil
+	return op.RequestBody, nil
 }
 
-// FindCallbackRequestBodySpec returns the request body media types for cbAddr.
-func (s *SpecFinder) FindCallbackRequestBodySpec(cbAddr CallbackAddress) (map[string]*MediaType, error) {
+// FindCallbackRequestBodySpec returns the [*RequestBody] specification for cbAddr.
+func (s *SpecFinder) FindCallbackRequestBodySpec(cbAddr CallbackAddress) (*RequestBody, error) {
 	op, err := s.FindCallbackOperationSpec(cbAddr)
 	if err != nil {
 		return nil, err
 	}
-	if op.RequestBody == nil {
-		return nil, nil
+	return op.RequestBody, nil
+}
+
+// findMatchingServerBase locates the matching server base path (if any) for
+// addr and concrete rawURI. Used by routed validation to strip configured
+// server prefixes cleanly before parameter extraction.
+func (s *SpecFinder) findMatchingServerBase(addr OperationAddress, rawURI string) string {
+	if s == nil || s.doc == nil {
+		return ""
 	}
-	return op.RequestBody.Content, nil
+	pf := NewPathFinder(s.doc, rawURI, addr.Method)
+	for _, srv := range pf.findServersForOperation(addr) {
+		candidatePath := composeFullOperationPath(srv, addr)
+		if IsPathMatchesSpec(candidatePath, pf.path) {
+			return strings.TrimRight(extractURIPath(srv.URL), "/")
+		}
+	}
+	return ""
 }

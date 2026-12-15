@@ -102,6 +102,14 @@ func (v *SchemaValidator) Formats() *FormatRegistry {
 	return v.formats
 }
 
+// schemaBudget bounds total schema evaluation work and retained combinator
+// errors across an entire validation call.
+type schemaBudget struct {
+	steps     int
+	maxSteps  int
+	maxErrors int
+}
+
 // Validate checks data against schema and attaches breadcrumb pointers to any
 // returned [*SchemaError].
 //
@@ -113,10 +121,24 @@ func (v *SchemaValidator) Validate(data any, schema *Schema, breadCrumb ...*Brea
 	} else {
 		bc = NewBreadCrumb()
 	}
-	return v.validateAt(data, schema, bc, 0)
+	budget := &schemaBudget{
+		maxSteps:  v.limits.MaxSchemaSteps,
+		maxErrors: v.limits.MaxCombinatorErrors,
+	}
+	if budget.maxSteps <= 0 {
+		budget.maxSteps = DefaultLimits().MaxSchemaSteps
+	}
+	if budget.maxErrors <= 0 {
+		budget.maxErrors = DefaultLimits().MaxCombinatorErrors
+	}
+	return v.validateAt(data, schema, bc, 0, budget)
 }
 
-func (v *SchemaValidator) validateAt(data any, schema *Schema, bc *BreadCrumb, depth int) error {
+func (v *SchemaValidator) validateAt(data any, schema *Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
+	budget.steps++
+	if budget.steps > budget.maxSteps {
+		return fmt.Errorf("%w: schema evaluation exceeded MaxSchemaSteps (%d)", ErrLimitExceeded, budget.maxSteps)
+	}
 	if depth > v.limits.MaxSchemaDepth {
 		return fmt.Errorf("%w: schema recursion depth exceeded MaxSchemaDepth (%d)", ErrLimitExceeded, v.limits.MaxSchemaDepth)
 	}
@@ -132,7 +154,7 @@ func (v *SchemaValidator) validateAt(data any, schema *Schema, bc *BreadCrumb, d
 		return nil
 	}
 
-	err := v.validateKeywords(data, schema, bc, depth)
+	err := v.validateKeywords(data, schema, bc, depth, budget)
 	if err != nil {
 		var se *SchemaError
 		if errors.As(err, &se) {
@@ -142,22 +164,36 @@ func (v *SchemaValidator) validateAt(data any, schema *Schema, bc *BreadCrumb, d
 	return err
 }
 
-func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCrumb, depth int) error {
-	// 1. Nullable (matching PHP SchemaValidator + cebe defaults):
+func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
+	// 1. Nullable (OpenAPI 3.0 nullable and OpenAPI 3.1 type array including "null"):
 	//    - explicit nullable: true/false takes precedence
-	//    - otherwise if type is present, nullable defaults to false unless "null" is in type
-	//    - otherwise (no type, no nullable) nullable defaults to true (PHP $schema->nullable ?? true)
+	//    - otherwise if type is present, null is allowed only if "null" is in type
+	//    - otherwise (no type, no nullable) null is allowed
 	nullableAllowed := false
 	if schema.Nullable != nil {
 		nullableAllowed = *schema.Nullable
 	} else if !schema.HasType {
 		nullableAllowed = true
-	}
-	if !nullableAllowed && data == nil && !schemaNullableByType(schema) {
-		return newKeywordMismatch("nullable", data, "Value cannot be null")
+	} else if schemaNullableByType(schema) {
+		nullableAllowed = true
 	}
 	if data == nil {
-		return nil
+		if !nullableAllowed {
+			return newKeywordMismatch("nullable", data, "Value cannot be null")
+		}
+		// Null values skip type-specific keywords (string/number/array/object),
+		// but still enforce enum, const, and composition keywords.
+		if schema.HasEnum {
+			if err := v.validateEnum(data, schema.Enum); err != nil {
+				return err
+			}
+		}
+		if schema.HasConst {
+			if !valuesStrictlyEqual(data, schema.Const) {
+				return newKeywordMismatch("const", data, "Value does not match const")
+			}
+		}
+		return v.validateCombinators(data, schema, bc, depth, budget)
 	}
 
 	// 2. Type and format.
@@ -196,7 +232,7 @@ func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCr
 		}
 	}
 
-	// 4. String keywords (using laravel-go-json-schema for leaf validation where matching).
+	// 4. String keywords.
 	if schema.MaxLength != nil {
 		if err := v.validateMaxLength(data, *schema.MaxLength); err != nil {
 			return err
@@ -225,7 +261,7 @@ func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCr
 		}
 	}
 	if schema.UniqueItems != nil && *schema.UniqueItems {
-		if err := v.validateUniqueItems(data); err != nil {
+		if err := v.validateUniqueItems(data, budget); err != nil {
 			return err
 		}
 	}
@@ -266,14 +302,14 @@ func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCr
 				if i >= len(arr) {
 					break
 				}
-				if err := v.validateAt(arr[i], itemSchema, bc.AddCrumb(i), depth+1); err != nil {
+				if err := v.validateAt(arr[i], itemSchema, bc.AddCrumb(i), depth+1, budget); err != nil {
 					return err
 				}
 			}
 		}
 	}
 	if schema.Items != nil {
-		if err := v.validateItems(data, schema, bc, depth); err != nil {
+		if err := v.validateItems(data, schema, bc, depth, budget); err != nil {
 			return err
 		}
 	}
@@ -281,43 +317,45 @@ func (v *SchemaValidator) validateKeywords(data any, schema *Schema, bc *BreadCr
 	// 9. Object properties, patternProperties, and additionalProperties.
 	_, isMap := data.(map[string]any)
 	isObjectSchema := schemaHasType(schema, "object")
-	if isObjectSchema || (len(schema.Properties) > 0 && isMap) || (len(schema.PatternProperties) > 0 && isMap) {
-		if len(schema.Properties) > 0 || len(schema.PatternProperties) > 0 || schema.AdditionalProperties != nil || schema.AdditionalPropertiesRef != nil {
-			if err := v.validateProperties(data, schema, bc, depth); err != nil {
-				return err
-			}
+	hasObjectKeywords := len(schema.Properties) > 0 || len(schema.PatternProperties) > 0 || schema.AdditionalProperties != nil || schema.AdditionalPropertiesRef != nil
+	if hasObjectKeywords && (isObjectSchema || isMap) {
+		if err := v.validateProperties(data, schema, bc, depth, budget); err != nil {
+			return err
 		}
 	}
 
 	// 10. Combinators: allOf, oneOf, anyOf, not.
+	return v.validateCombinators(data, schema, bc, depth, budget)
+}
+
+func (v *SchemaValidator) validateCombinators(data any, schema *Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
 	if len(schema.AllOf) > 0 {
 		for _, sub := range schema.AllOf {
-			if err := v.validateAt(data, sub, bc, depth+1); err != nil {
+			if err := v.validateAt(data, sub, bc, depth+1, budget); err != nil {
 				return err
 			}
 		}
 	}
 	if len(schema.OneOf) > 0 {
-		if err := v.validateOneOf(data, schema.OneOf, bc, depth); err != nil {
+		if err := v.validateOneOf(data, schema.OneOf, bc, depth, budget); err != nil {
 			return err
 		}
 	}
 	if len(schema.AnyOf) > 0 {
-		if err := v.validateAnyOf(data, schema.AnyOf, bc, depth); err != nil {
+		if err := v.validateAnyOf(data, schema.AnyOf, bc, depth, budget); err != nil {
 			return err
 		}
 	}
 	if schema.Not != nil {
-		if err := v.validateNot(data, schema.Not, bc, depth); err != nil {
+		if err := v.validateNot(data, schema.Not, bc, depth, budget); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
 func schemaNullableByType(s *Schema) bool {
-	return len(s.Types) > 1 && slices.Contains(s.Types, "null")
+	return slices.Contains(s.Types, "null")
 }
 
 func schemaHasType(s *Schema, target string) bool {
@@ -415,9 +453,9 @@ func (v *SchemaValidator) validateMaximum(data any, maximum float64, exclusive b
 	}
 	if !res.Valid() {
 		if exclusive {
-			return newKeywordMismatch("maximum", data, fmt.Sprintf("Value %v must be less than %v", data, maximum))
+			return newKeywordMismatch("maximum", data, fmt.Sprintf("Value must be less than %v", maximum))
 		}
-		return newKeywordMismatch("maximum", data, fmt.Sprintf("Value %v must be less or equal to %v", data, maximum))
+		return newKeywordMismatch("maximum", data, fmt.Sprintf("Value must be less or equal to %v", maximum))
 	}
 	return nil
 }
@@ -436,9 +474,9 @@ func (v *SchemaValidator) validateMinimum(data any, minimum float64, exclusive b
 	}
 	if !res.Valid() {
 		if exclusive {
-			return newKeywordMismatch("minimum", data, fmt.Sprintf("Value %v must be greater than %v", data, minimum))
+			return newKeywordMismatch("minimum", data, fmt.Sprintf("Value must be greater than %v", minimum))
 		}
-		return newKeywordMismatch("minimum", data, fmt.Sprintf("Value %v must be greater or equal to %v", data, minimum))
+		return newKeywordMismatch("minimum", data, fmt.Sprintf("Value must be greater or equal to %v", minimum))
 	}
 	return nil
 }
@@ -452,7 +490,7 @@ func (v *SchemaValidator) validateMaxLength(data any, maxLength int) error {
 		return newInvalidSchemaError("maxLength must be non-negative", nil)
 	}
 	if utf8.RuneCountInString(s) > maxLength {
-		return newKeywordMismatch("maxLength", data, fmt.Sprintf("Length of '%s' must be shorter or equal to %d", s, maxLength))
+		return newKeywordMismatch("maxLength", data, fmt.Sprintf("String length must be shorter or equal to %d", maxLength))
 	}
 	return nil
 }
@@ -466,7 +504,7 @@ func (v *SchemaValidator) validateMinLength(data any, minLength int) error {
 		return newInvalidSchemaError("minLength must be non-negative", nil)
 	}
 	if utf8.RuneCountInString(s) < minLength {
-		return newKeywordMismatch("minLength", data, fmt.Sprintf("Length of '%s' must be longer or equal to %d", s, minLength))
+		return newKeywordMismatch("minLength", data, fmt.Sprintf("String length must be longer or equal to %d", minLength))
 	}
 	return nil
 }
@@ -545,7 +583,7 @@ func (v *SchemaValidator) validateMinItems(data any, minItems int) error {
 	return nil
 }
 
-func (v *SchemaValidator) validateUniqueItems(data any) error {
+func (v *SchemaValidator) validateUniqueItems(data any, budget *schemaBudget) error {
 	arr, ok := asSlice(data)
 	if !ok {
 		return newInvalidSchemaError("uniqueItems expects array data", nil)
@@ -553,18 +591,28 @@ func (v *SchemaValidator) validateUniqueItems(data any) error {
 	if len(arr) <= 1 {
 		return nil
 	}
-	// Fast O(n) canonical hashing with bounded comparison count fallback.
-	seen := make(map[string][]any, len(arr))
-	comparisons := 0
+	maxWork := v.limits.MaxUniqueItemsComparisons
+	// Avoid preallocating proportional to untrusted array length.
+	seen := make(map[string][]any, min(len(arr), min(maxWork, 64)))
+	work := 0
 	for _, item := range arr {
-		key, err := canonicalItemKey(item)
-		if err != nil {
+		work++
+		budget.steps++
+		if work > maxWork {
+			return fmt.Errorf("%w: uniqueItems exceeded MaxUniqueItemsComparisons (%d)", ErrLimitExceeded, maxWork)
+		}
+		if budget.steps > budget.maxSteps {
+			return fmt.Errorf("%w: schema evaluation exceeded MaxSchemaSteps (%d)", ErrLimitExceeded, budget.maxSteps)
+		}
+		var sb strings.Builder
+		if err := writeCanonicalItemKey(&sb, item, 0, v.limits.MaxSchemaDepth, &work, maxWork); err != nil {
 			return err
 		}
+		key := sb.String()
 		for _, prev := range seen[key] {
-			comparisons++
-			if comparisons > v.limits.MaxUniqueItemsComparisons {
-				return fmt.Errorf("%w: uniqueItems exceeded MaxUniqueItemsComparisons (%d)", ErrLimitExceeded, v.limits.MaxUniqueItemsComparisons)
+			work++
+			if work > maxWork {
+				return fmt.Errorf("%w: uniqueItems exceeded MaxUniqueItemsComparisons (%d)", ErrLimitExceeded, maxWork)
 			}
 			if valuesStrictlyEqual(prev, item) {
 				return newKeywordMismatch("uniqueItems", data, "All array items must be unique")
@@ -575,30 +623,63 @@ func (v *SchemaValidator) validateUniqueItems(data any) error {
 	return nil
 }
 
-func canonicalItemKey(v any) (string, error) {
+func writeCanonicalItemKey(sb *strings.Builder, v any, depth, maxDepth int, work *int, maxWork int) error {
+	if depth > maxDepth {
+		return fmt.Errorf("%w: uniqueItems nesting exceeded MaxSchemaDepth (%d)", ErrLimitExceeded, maxDepth)
+	}
+	*work++
+	if *work > maxWork {
+		return fmt.Errorf("%w: uniqueItems exceeded MaxUniqueItemsComparisons (%d)", ErrLimitExceeded, maxWork)
+	}
 	switch x := v.(type) {
 	case nil:
-		return "null", nil
+		sb.WriteString("null")
 	case bool:
 		if x {
-			return "bool:true", nil
+			sb.WriteString("bool:true")
+		} else {
+			sb.WriteString("bool:false")
 		}
-		return "bool:false", nil
 	case int:
-		return fmt.Sprintf("int:%d", x), nil
+		fmt.Fprintf(sb, "int:%d", x)
 	case int64:
-		return fmt.Sprintf("int:%d", x), nil
+		fmt.Fprintf(sb, "int:%d", x)
 	case float64:
-		return fmt.Sprintf("float:%.17g", x), nil
+		fmt.Fprintf(sb, "float:%.17g", x)
 	case string:
-		return "str:" + x, nil
+		fmt.Fprintf(sb, "str:%d:%s", len(x), x)
+	case []any:
+		sb.WriteByte('[')
+		for i, elem := range x {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			if err := writeCanonicalItemKey(sb, elem, depth+1, maxDepth, work, maxWork); err != nil {
+				return err
+			}
+		}
+		sb.WriteByte(']')
+	case map[string]any:
+		sb.WriteByte('{')
+		for i, k := range sortedMapKeys(x) {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(sb, "%d:%s=", len(k), k)
+			if err := writeCanonicalItemKey(sb, x[k], depth+1, maxDepth, work, maxWork); err != nil {
+				return err
+			}
+		}
+		sb.WriteByte('}')
 	default:
 		b, err := json.Marshal(x)
 		if err != nil {
-			return "", newInvalidSchemaError(fmt.Sprintf("unable to compare uniqueItems element: %v", err), err)
+			return newInvalidSchemaError("unable to compare uniqueItems element", err)
 		}
-		return "json:" + string(b), nil
+		sb.WriteString("json:")
+		sb.Write(b)
 	}
+	return nil
 }
 
 func (v *SchemaValidator) validateMaxProperties(data any, maxProps int) error {
@@ -665,7 +746,7 @@ func (v *SchemaValidator) validateEnum(data any, enum []any) error {
 	return newKeywordMismatch("enum", data, "Value must be present in the enum")
 }
 
-func (v *SchemaValidator) validateItems(data any, schema *Schema, bc *BreadCrumb, depth int) error {
+func (v *SchemaValidator) validateItems(data any, schema *Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
 	arr, ok := asSlice(data)
 	if !ok {
 		return newInvalidSchemaError("items expects array data", nil)
@@ -675,14 +756,14 @@ func (v *SchemaValidator) validateItems(data any, schema *Schema, bc *BreadCrumb
 	}
 	startIdx := len(schema.PrefixItems)
 	for i := startIdx; i < len(arr); i++ {
-		if err := v.validateAt(arr[i], schema.Items, bc.AddCrumb(i), depth+1); err != nil {
+		if err := v.validateAt(arr[i], schema.Items, bc.AddCrumb(i), depth+1, budget); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *BreadCrumb, depth int) error {
+func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
 	obj, ok := asObjectMap(data)
 	if !ok {
 		return newInvalidSchemaError("properties expects object data", nil)
@@ -703,7 +784,7 @@ func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *Bread
 		if !exists {
 			continue
 		}
-		if err := v.validateAt(val, propSchema, bc.AddCrumb(propName), depth+1); err != nil {
+		if err := v.validateAt(val, propSchema, bc.AddCrumb(propName), depth+1, budget); err != nil {
 			return err
 		}
 	}
@@ -726,7 +807,7 @@ func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *Bread
 			for _, k := range dataKeys {
 				if re.MatchString(k) {
 					matchedByPattern[k] = true
-					if err := v.validateAt(obj[k], sub, bc.AddCrumb(k), depth+1); err != nil {
+					if err := v.validateAt(obj[k], sub, bc.AddCrumb(k), depth+1, budget); err != nil {
 						return err
 					}
 				}
@@ -740,7 +821,7 @@ func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *Bread
 			if _, declared := schema.Properties[k]; declared || matchedByPattern[k] {
 				continue
 			}
-			if err := v.validateAt(obj[k], schema.AdditionalPropertiesRef, bc.AddCrumb(k), depth+1); err != nil {
+			if err := v.validateAt(obj[k], schema.AdditionalPropertiesRef, bc.AddCrumb(k), depth+1, budget); err != nil {
 				return err
 			}
 		}
@@ -766,18 +847,20 @@ func (v *SchemaValidator) validateProperties(data any, schema *Schema, bc *Bread
 	return nil
 }
 
-func (v *SchemaValidator) validateOneOf(data any, subs []*Schema, bc *BreadCrumb, depth int) error {
+func (v *SchemaValidator) validateOneOf(data any, subs []*Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
 	var inner []*SchemaError
 	validCount := 0
 	for _, sub := range subs {
-		err := v.validateAt(data, sub, bc, depth+1)
+		err := v.validateAt(data, sub, bc, depth+1, budget)
 		if err == nil {
 			validCount++
 			continue
 		}
 		var se *SchemaError
 		if errors.As(err, &se) {
-			inner = append(inner, se)
+			if len(inner) < budget.maxErrors {
+				inner = append(inner, se)
+			}
 		} else {
 			return err
 		}
@@ -791,16 +874,18 @@ func (v *SchemaValidator) validateOneOf(data any, subs []*Schema, bc *BreadCrumb
 	return newTooManyValidSchemas("oneOf", data, validCount, fmt.Sprintf("Data must match exactly one schema, but matched %d", validCount))
 }
 
-func (v *SchemaValidator) validateAnyOf(data any, subs []*Schema, bc *BreadCrumb, depth int) error {
+func (v *SchemaValidator) validateAnyOf(data any, subs []*Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
 	var inner []*SchemaError
 	for _, sub := range subs {
-		err := v.validateAt(data, sub, bc, depth+1)
+		err := v.validateAt(data, sub, bc, depth+1, budget)
 		if err == nil {
 			return nil
 		}
 		var se *SchemaError
 		if errors.As(err, &se) {
-			inner = append(inner, se)
+			if len(inner) < budget.maxErrors {
+				inner = append(inner, se)
+			}
 		} else {
 			return err
 		}
@@ -808,8 +893,8 @@ func (v *SchemaValidator) validateAnyOf(data any, subs []*Schema, bc *BreadCrumb
 	return newNotEnoughValidSchemas("anyOf", data, inner, "Data must match at least one schema")
 }
 
-func (v *SchemaValidator) validateNot(data any, sub *Schema, bc *BreadCrumb, depth int) error {
-	err := v.validateAt(data, sub, bc, depth+1)
+func (v *SchemaValidator) validateNot(data any, sub *Schema, bc *BreadCrumb, depth int, budget *schemaBudget) error {
+	err := v.validateAt(data, sub, bc, depth+1, budget)
 	if err == nil {
 		return newKeywordMismatch("not", data, "Data must not match the schema")
 	}

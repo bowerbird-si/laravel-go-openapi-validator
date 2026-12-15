@@ -696,6 +696,14 @@ paths:
 	}
 
 	cache := openapivalidator.NewMemoryCache()
+	b1 := openapivalidator.NewBuilder().
+		FromYAMLFile(mainFile).
+		WithCache(cache, time.Minute).
+		OverrideCacheKey("file-ref-api")
+	doc1, err := b1.Document()
+	if err != nil {
+		t.Fatalf("build first document: %v", err)
+	}
 	mw, err := openapivalidator.NewBuilder().
 		FromYAMLFile(mainFile).
 		WithCache(cache, time.Minute).
@@ -704,9 +712,16 @@ paths:
 	if err != nil {
 		t.Fatalf("build middleware: %v", err)
 	}
-
-	if _, hit := cache.Get("file-ref-api"); !hit {
-		t.Fatal("expected cache hit after building middleware")
+	doc2, err := openapivalidator.NewBuilder().
+		FromYAMLFile(mainFile).
+		WithCache(cache, time.Minute).
+		OverrideCacheKey("file-ref-api").
+		Document()
+	if err != nil {
+		t.Fatalf("build cached document: %v", err)
+	}
+	if doc1 != doc2 {
+		t.Fatal("expected cache hit reusing identical *Document pointer under matching policy")
 	}
 
 	handler := mw.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -747,5 +762,563 @@ paths:
 	badRespHandler.ServeHTTP(recBadResp, reqOK2)
 	if recBadResp.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 for invalid response, got %d", recBadResp.Code)
+	}
+}
+
+func TestBuilderFromDocumentAndRoutedAndCallbacks(t *testing.T) {
+	spec := `
+openapi: "3.0.3"
+info:
+  title: Builder & Callback Test
+  version: "1.0.0"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /orders/{id}:
+    post:
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [item]
+              properties:
+                item:
+                  type: string
+                  minLength: 2
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orderId]
+                properties:
+                  orderId:
+                    type: integer
+      callbacks:
+        onCreated:
+          "{$request.body#/callbackUrl}":
+            post:
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema:
+                      type: object
+                      required: [event]
+                      properties:
+                        event:
+                          type: string
+                          minLength: 3
+              responses:
+                "200":
+                  description: Ack
+                  content:
+                    application/json:
+                      schema:
+                        type: object
+                        required: [ack]
+                        properties:
+                          ack:
+                            type: boolean
+`
+	doc, err := openapivalidator.NewBuilder().FromYAML(spec).Document()
+	if err != nil {
+		t.Fatalf("load doc: %v", err)
+	}
+
+	// FromDocument wires validators without reparsing.
+	srvVal, err := openapivalidator.NewBuilder().FromDocument(doc).ServerRequestValidator()
+	if err != nil {
+		t.Fatalf("FromDocument ServerRequestValidator: %v", err)
+	}
+	if srvVal.Document() != doc {
+		t.Fatal("FromDocument did not preserve *Document")
+	}
+	reqOK := httptest.NewRequest(http.MethodPost, "/orders/42", strings.NewReader(`{"item":"book"}`))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Authorization", "Bearer tok")
+	if _, err := srvVal.Validate(reqOK); err != nil {
+		t.Fatalf("FromDocument valid request failed: %v", err)
+	}
+	reqBad := httptest.NewRequest(http.MethodPost, "/orders/42", strings.NewReader(`{"item":"x"}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	reqBad.Header.Set("Authorization", "Bearer tok")
+	if _, err := srvVal.Validate(reqBad); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("FromDocument expected ErrInvalidBody, got %v", err)
+	}
+
+	// RoutedRequestValidator accepts valid and rejects invalid path/body/security.
+	routedVal, err := openapivalidator.NewBuilder().FromDocument(doc).RoutedRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opAddr := openapivalidator.NewOperationAddress("/orders/{id}", "post")
+	if err := routedVal.Validate(opAddr, reqOK); err != nil {
+		t.Fatalf("routed valid request failed: %v", err)
+	}
+	reqBadPath := httptest.NewRequest(http.MethodPost, "/orders/not-an-int", strings.NewReader(`{"item":"book"}`))
+	reqBadPath.Header.Set("Content-Type", "application/json")
+	reqBadPath.Header.Set("Authorization", "Bearer tok")
+	if err := routedVal.Validate(opAddr, reqBadPath); !errors.Is(err, openapivalidator.ErrInvalidPath) {
+		t.Fatalf("routed invalid path expected ErrInvalidPath, got %v", err)
+	}
+	reqNoAuth := httptest.NewRequest(http.MethodPost, "/orders/42", strings.NewReader(`{"item":"book"}`))
+	reqNoAuth.Header.Set("Content-Type", "application/json")
+	if err := routedVal.Validate(opAddr, reqNoAuth); !errors.Is(err, openapivalidator.ErrInvalidSecurity) {
+		t.Fatalf("routed missing auth expected ErrInvalidSecurity, got %v", err)
+	}
+
+	// CallbackRequestValidator and CallbackResponseValidator reject invalid bodies/statuses.
+	cbReqVal, err := openapivalidator.NewBuilder().FromDocument(doc).CallbackRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbRespVal, err := openapivalidator.NewBuilder().FromDocument(doc).CallbackResponseValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cbAddr := openapivalidator.NewCallbackAddress("/orders/{id}", "post", "onCreated", "post")
+
+	cbReqOK := httptest.NewRequest(http.MethodPost, "https://cb.example.test/hook", strings.NewReader(`{"event":"created"}`))
+	cbReqOK.Header.Set("Content-Type", "application/json")
+	if err := cbReqVal.Validate(cbAddr, cbReqOK); err != nil {
+		t.Fatalf("valid callback request failed: %v", err)
+	}
+	cbReqBad := httptest.NewRequest(http.MethodPost, "https://cb.example.test/hook", strings.NewReader(`{"event":"no"}`))
+	cbReqBad.Header.Set("Content-Type", "application/json")
+	if err := cbReqVal.Validate(cbAddr, cbReqBad); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("invalid callback request body expected ErrInvalidBody, got %v", err)
+	}
+
+	cbRespOK := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"ack":true}`)),
+	}
+	if err := cbRespVal.Validate(cbAddr, cbRespOK); err != nil {
+		t.Fatalf("valid callback response failed: %v", err)
+	}
+	cbRespBadBody := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"ack":"yes"}`)),
+	}
+	if err := cbRespVal.Validate(cbAddr, cbRespBadBody); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("invalid callback response body expected ErrInvalidBody, got %v", err)
+	}
+	cbRespBadStatus := &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader("")),
+	}
+	if err := cbRespVal.Validate(cbAddr, cbRespBadStatus); !errors.Is(err, openapivalidator.ErrNoResponseCode) {
+		t.Fatalf("unexpected callback response status expected ErrNoResponseCode, got %v", err)
+	}
+}
+
+func TestRequestBodyRequiredOptionalAndMultipartEdgeCases(t *testing.T) {
+	spec := `
+openapi: "3.0.3"
+paths:
+  /optional:
+    post:
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+      responses:
+        "200":
+          description: ok
+  /required:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: ok
+  /upload:
+    post:
+      requestBody:
+        required: false
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [title, count]
+              properties:
+                title:
+                  type: string
+                  minLength: 2
+                count:
+                  type: integer
+            encoding:
+              title:
+                contentType: text/plain
+                headers:
+                  X-Tag:
+                    schema:
+                      type: string
+      responses:
+        "200":
+          description: ok
+`
+	v, err := openapivalidator.NewBuilder().FromYAML(spec).ServerRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Absent optional body with no Content-Type passes.
+	reqOptAbsent := httptest.NewRequest(http.MethodPost, "/optional", nil)
+	if _, err := v.Validate(reqOptAbsent); err != nil {
+		t.Fatalf("optional absent body should pass, got %v", err)
+	}
+	// Non-empty optional body without Content-Type fails.
+	reqOptNoCT := httptest.NewRequest(http.MethodPost, "/optional", strings.NewReader(`{"name":"Ada"}`))
+	if _, err := v.Validate(reqOptNoCT); !errors.Is(err, openapivalidator.ErrInvalidHeaders) {
+		t.Fatalf("non-empty optional body without Content-Type expected ErrInvalidHeaders, got %v", err)
+	}
+
+	// Absent required body fails with missing Content-Type.
+	reqReqAbsent := httptest.NewRequest(http.MethodPost, "/required", nil)
+	if _, err := v.Validate(reqReqAbsent); !errors.Is(err, openapivalidator.ErrInvalidHeaders) {
+		t.Fatalf("required absent body expected ErrInvalidHeaders, got %v", err)
+	}
+
+	// Empty raw multipart body with boundary and no parsed form fails required schema check.
+	reqEmptyMP := httptest.NewRequest(http.MethodPost, "/upload", nil)
+	reqEmptyMP.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	if _, err := v.Validate(reqEmptyMP); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("empty multipart body with required properties expected ErrInvalidBody, got %v", err)
+	}
+
+	// Empty raw multipart body without boundary fails.
+	reqEmptyMPNoBoundary := httptest.NewRequest(http.MethodPost, "/upload", nil)
+	reqEmptyMPNoBoundary.Header.Set("Content-Type", "multipart/form-data")
+	if _, err := v.Validate(reqEmptyMPNoBoundary); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("empty multipart without boundary expected ErrInvalidBody, got %v", err)
+	}
+
+	// Pre-parsed multipart form with encoding rules on Value part fails closed.
+	reqParsedEnc := httptest.NewRequest(http.MethodPost, "/upload", nil)
+	reqParsedEnc.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	reqParsedEnc.MultipartForm = &multipart.Form{
+		Value: map[string][]string{"title": {"ok"}, "count": {"3"}},
+	}
+	if _, err := v.Validate(reqParsedEnc); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("pre-parsed multipart with uncheckable Value encoding expected ErrInvalidBody, got %v", err)
+	}
+
+	// Pre-parsed multipart form without encoding rules rejects invalid schema values.
+	simpleUploadSpec := `
+openapi: "3.0.3"
+paths:
+  /simple-upload:
+    post:
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [title, count]
+              properties:
+                title:
+                  type: string
+                  minLength: 3
+                count:
+                  type: integer
+      responses:
+        "200":
+          description: ok
+`
+	vSimple, err := openapivalidator.NewBuilder().FromYAML(simpleUploadSpec).ServerRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqParsedInvalid := httptest.NewRequest(http.MethodPost, "/simple-upload", nil)
+	reqParsedInvalid.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	reqParsedInvalid.MultipartForm = &multipart.Form{
+		Value: map[string][]string{"title": {"a"}, "count": {"not-int"}},
+	}
+	if _, err := vSimple.Validate(reqParsedInvalid); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("invalid pre-parsed multipart expected ErrInvalidBody, got %v", err)
+	}
+}
+
+func TestSchemaKeywordsMinMaxAdditionalPropertiesAndOAS31NullAndRefSiblings(t *testing.T) {
+	sv := openapivalidator.NewSchemaValidator(openapivalidator.ValidateAsRequest)
+
+	// minLength, minItems, maxItems, minProperties all reject invalid values.
+	cases := []struct {
+		name    string
+		schema  string
+		data    any
+		wantErr error
+		wantKW  string
+	}{
+		{
+			name:    "minLength",
+			schema:  `{"type":"string","minLength":3}`,
+			data:    "ab",
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "minLength",
+		},
+		{
+			name:    "minItems",
+			schema:  `{"type":"array","minItems":2}`,
+			data:    []any{"a"},
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "minItems",
+		},
+		{
+			name:    "maxItems",
+			schema:  `{"type":"array","maxItems":2}`,
+			data:    []any{"a", "b", "c"},
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "maxItems",
+		},
+		{
+			name:    "minProperties",
+			schema:  `{"type":"object","minProperties":2}`,
+			data:    map[string]any{"a": 1},
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "minProperties",
+		},
+		{
+			name:    "additionalProperties-only-without-type",
+			schema:  `{"additionalProperties":false}`,
+			data:    map[string]any{"extra": 1},
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "additionalProperties",
+		},
+		{
+			name:    "null-checked-against-enum",
+			schema:  `{"type":["string","null"],"enum":["a","b"]}`,
+			data:    nil,
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "enum",
+		},
+		{
+			name:    "null-checked-against-const",
+			schema:  `{"const":"only-this"}`,
+			data:    nil,
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "const",
+		},
+		{
+			name:    "null-checked-against-not",
+			schema:  `{"not":{"type":"null"}}`,
+			data:    nil,
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "not",
+		},
+		{
+			name:    "null-checked-against-allOf",
+			schema:  `{"allOf":[{"type":"string"}]}`,
+			data:    nil,
+			wantErr: openapivalidator.ErrKeywordMismatch,
+			wantKW:  "nullable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := openapivalidator.ParseSchemaFromJSON([]byte(tc.schema))
+			if err != nil {
+				t.Fatalf("parse schema: %v", err)
+			}
+			err = sv.Validate(tc.data, s)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v, got %v", tc.wantErr, err)
+			}
+			var se *openapivalidator.SchemaError
+			if !errors.As(err, &se) || se.Keyword != tc.wantKW {
+				t.Fatalf("expected keyword %q, got %+v", tc.wantKW, se)
+			}
+		})
+	}
+
+	// OpenAPI 3.1 $ref siblings are evaluated conjunctively (sibling cannot weaken target).
+	oas31Spec := `
+openapi: "3.1.0"
+components:
+  schemas:
+    StrictCode:
+      type: string
+      minLength: 5
+paths:
+  /code:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StrictCode"
+              minLength: 1
+              maxLength: 8
+      responses:
+        "200":
+          description: ok
+`
+	v31, err := openapivalidator.NewBuilder().FromYAML(oas31Spec).ServerRequestValidator()
+	if err != nil {
+		t.Fatalf("build OAS 3.1 validator: %v", err)
+	}
+	// Too short for referenced minLength=5 (sibling minLength=1 must NOT relax it).
+	reqShort := httptest.NewRequest(http.MethodPost, "/code", strings.NewReader(`"abc"`))
+	reqShort.Header.Set("Content-Type", "application/json")
+	if _, err := v31.Validate(reqShort); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("expected $ref target minLength=5 to reject 'abc', got %v", err)
+	}
+	// Too long for sibling maxLength=8.
+	reqLong := httptest.NewRequest(http.MethodPost, "/code", strings.NewReader(`"123456789"`))
+	reqLong.Header.Set("Content-Type", "application/json")
+	if _, err := v31.Validate(reqLong); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("expected sibling maxLength=8 to reject 9-char string, got %v", err)
+	}
+	// Satisfies both minLength=5 and maxLength=8.
+	reqValid := httptest.NewRequest(http.MethodPost, "/code", strings.NewReader(`"abcdef"`))
+	reqValid.Header.Set("Content-Type", "application/json")
+	if _, err := v31.Validate(reqValid); err != nil {
+		t.Fatalf("expected 'abcdef' to pass conjunctive $ref+sibling, got %v", err)
+	}
+}
+
+func TestLabelExplodeAndRepeatedQueryExplodeAndDiscriminatorNoOp(t *testing.T) {
+	spec := `
+openapi: "3.0.3"
+paths:
+  /labels/{ids}:
+    get:
+      parameters:
+        - name: ids
+          in: path
+          required: true
+          style: label
+          explode: true
+          schema:
+            type: array
+            minItems: 2
+            items:
+              type: integer
+      responses:
+        "200":
+          description: ok
+  /search:
+    get:
+      parameters:
+        - name: id
+          in: query
+          style: form
+          explode: true
+          schema:
+            type: array
+            minItems: 2
+            items:
+              type: integer
+      responses:
+        "200":
+          description: ok
+  /pet:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [petType, bark]
+                  properties:
+                    petType: { type: string }
+                    bark: { type: boolean }
+                - type: object
+                  required: [petType, meow]
+                  properties:
+                    petType: { type: string }
+                    meow: { type: boolean }
+              discriminator:
+                propertyName: petType
+      responses:
+        "200":
+          description: ok
+`
+	v, err := openapivalidator.NewBuilder().FromYAML(spec).ServerRequestValidator()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Label explode uses '.' separator, NOT ','.
+	if _, err := v.Validate(httptest.NewRequest(http.MethodGet, "/labels/.1.2.3", nil)); err != nil {
+		t.Fatalf("label explode .1.2.3 should pass, got %v", err)
+	}
+	if _, err := v.Validate(httptest.NewRequest(http.MethodGet, "/labels/.1,2,3", nil)); !errors.Is(err, openapivalidator.ErrInvalidPath) {
+		t.Fatalf("label explode with comma .1,2,3 should fail, got %v", err)
+	}
+
+	// Repeated query keys (?id=1&id=2) with style=form explode=true.
+	if _, err := v.Validate(httptest.NewRequest(http.MethodGet, "/search?id=1&id=2", nil)); err != nil {
+		t.Fatalf("repeated query ?id=1&id=2 should pass, got %v", err)
+	}
+	if _, err := v.Validate(httptest.NewRequest(http.MethodGet, "/search?id=1&id=bad", nil)); !errors.Is(err, openapivalidator.ErrInvalidQueryArgs) {
+		t.Fatalf("repeated query with invalid item ?id=1&id=bad should fail, got %v", err)
+	}
+
+	// Discriminator is parsed and follows upstream 0.24 no-op behavior (oneOf validates directly).
+	reqDog := httptest.NewRequest(http.MethodPost, "/pet", strings.NewReader(`{"petType":"dog","bark":true}`))
+	reqDog.Header.Set("Content-Type", "application/json")
+	if _, err := v.Validate(reqDog); err != nil {
+		t.Fatalf("discriminator oneOf dog should pass, got %v", err)
+	}
+	reqNeither := httptest.NewRequest(http.MethodPost, "/pet", strings.NewReader(`{"petType":"dog"}`))
+	reqNeither.Header.Set("Content-Type", "application/json")
+	if _, err := v.Validate(reqNeither); !errors.Is(err, openapivalidator.ErrInvalidBody) {
+		t.Fatalf("discriminator oneOf missing variant field should fail, got %v", err)
+	}
+}
+
+func TestMemoryCacheExpiryAndConcurrentRefresh(t *testing.T) {
+	cache := openapivalidator.NewMemoryCache()
+	doc1 := &openapivalidator.Document{OpenAPI: "3.0.3"}
+	doc2 := &openapivalidator.Document{OpenAPI: "3.1.0"}
+
+	cache.Set("expiring", doc1, 20*time.Millisecond)
+	if got, ok := cache.Get("expiring"); !ok || got != doc1 {
+		t.Fatalf("expected immediate cache hit, got (%v, %v)", got, ok)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if got, ok := cache.Get("expiring"); ok || got != nil {
+		t.Fatalf("expected expired cache miss, got (%v, %v)", got, ok)
+	}
+
+	// Refreshing with a fresh TTL persists cleanly.
+	cache.Set("expiring", doc2, time.Minute)
+	if got, ok := cache.Get("expiring"); !ok || got != doc2 {
+		t.Fatalf("expected refreshed cache hit, got (%v, %v)", got, ok)
 	}
 }

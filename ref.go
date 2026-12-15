@@ -13,7 +13,12 @@ import (
 	jsonschema "github.com/bowerbird-si/laravel-go-json-schema"
 )
 
-// docLoader loads and resolves an OpenAPI document and bounded local file $refs.
+// errCyclicRef is an internal sentinel distinguishing a cyclic $ref on an
+// active resolution stack from limit violations or policy errors.
+var errCyclicRef = errors.New("cyclic $ref")
+
+// docLoader loads and resolves an OpenAPI document and bounded local file $refs
+// with cumulative byte and YAML node budgets across all referenced files.
 type docLoader struct {
 	limits        Limits
 	allowedRefDir string
@@ -21,6 +26,8 @@ type docLoader struct {
 	files         map[string]*orderedMap // canonical relative file key -> parsed root
 	schemas       map[string]*Schema     // memoized (file + "#" + pointer) -> *Schema
 	refSteps      int
+	totalBytes    int64
+	totalNodes    int
 }
 
 func newDocLoader(limits Limits, allowedRefDir string) (*docLoader, error) {
@@ -36,11 +43,11 @@ func newDocLoader(limits Limits, allowedRefDir string) (*docLoader, error) {
 	if allowedRefDir != "" {
 		abs, err := filepath.Abs(allowedRefDir)
 		if err != nil {
-			return nil, newInvalidSchemaError(fmt.Sprintf("invalid AllowedRefDir %q: %v", allowedRefDir, err), err)
+			return nil, newInvalidSchemaError("invalid AllowedRefDir configuration", nil)
 		}
 		r, err := os.OpenRoot(abs)
 		if err != nil {
-			return nil, newInvalidSchemaError(fmt.Sprintf("unable to open AllowedRefDir %q: %v", allowedRefDir, err), err)
+			return nil, newInvalidSchemaError("unable to open configured AllowedRefDir", nil)
 		}
 		l.allowedRefDir = abs
 		l.root = r
@@ -55,8 +62,19 @@ func (l *docLoader) close() {
 	}
 }
 
+func (l *docLoader) chargeBytes(n int64) error {
+	if n > l.limits.MaxDocumentBytes-l.totalBytes {
+		return fmt.Errorf("%w: cumulative document size exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, l.limits.MaxDocumentBytes)
+	}
+	l.totalBytes += n
+	return nil
+}
+
 func (l *docLoader) loadFromYAML(raw []byte, rootFileRel string) (*Document, error) {
-	rootMap, err := parseYAMLDocument(raw, l.limits)
+	if err := l.chargeBytes(int64(len(raw))); err != nil {
+		return nil, err
+	}
+	rootMap, err := parseYAMLDocument(raw, l.limits, &l.totalNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +82,10 @@ func (l *docLoader) loadFromYAML(raw []byte, rootFileRel string) (*Document, err
 }
 
 func (l *docLoader) loadFromJSON(raw []byte, rootFileRel string) (*Document, error) {
-	rootMap, err := parseJSONDocument(raw, l.limits)
+	if err := l.chargeBytes(int64(len(raw))); err != nil {
+		return nil, err
+	}
+	rootMap, err := parseJSONDocument(raw, l.limits, &l.totalNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +95,7 @@ func (l *docLoader) loadFromJSON(raw []byte, rootFileRel string) (*Document, err
 func (l *docLoader) loadFromFile(filePath string, isJSON bool) (*Document, error) {
 	absFile, err := filepath.Abs(filePath)
 	if err != nil {
-		return nil, newInvalidSchemaError(fmt.Sprintf("invalid spec file path %q: %v", filePath, err), err)
+		return nil, newInvalidSchemaError("invalid OpenAPI spec file path", nil)
 	}
 
 	// If no explicit AllowedRefDir was set, jail file reads and relative $refs
@@ -83,7 +104,7 @@ func (l *docLoader) loadFromFile(filePath string, isJSON bool) (*Document, error
 		dir := filepath.Dir(absFile)
 		r, err := os.OpenRoot(dir)
 		if err != nil {
-			return nil, newInvalidSchemaError(fmt.Sprintf("unable to open spec directory %q: %v", dir, err), err)
+			return nil, newInvalidSchemaError("unable to open OpenAPI spec directory", nil)
 		}
 		l.allowedRefDir = dir
 		l.root = r
@@ -91,7 +112,7 @@ func (l *docLoader) loadFromFile(filePath string, isJSON bool) (*Document, error
 
 	rel, err := filepath.Rel(l.allowedRefDir, absFile)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return nil, newInvalidSchemaError(fmt.Sprintf("spec file %q is outside AllowedRefDir", filePath), nil)
+		return nil, newInvalidSchemaError("OpenAPI spec file is outside AllowedRefDir", nil)
 	}
 	relSlash := filepath.ToSlash(rel)
 
@@ -112,31 +133,32 @@ func (l *docLoader) readBoundedRootFile(relSlash string) ([]byte, error) {
 	}
 	clean := path.Clean(relSlash)
 	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-		return nil, newInvalidSchemaError(fmt.Sprintf("invalid relative file path %q", relSlash), nil)
+		return nil, newInvalidSchemaError("invalid relative file reference path", nil)
 	}
 	f, err := l.root.Open(filepath.FromSlash(clean))
 	if err != nil {
-		return nil, newInvalidSchemaError(fmt.Sprintf("unable to read referenced file %q: %v", clean, err), err)
+		return nil, newInvalidSchemaError("unable to open referenced local file", nil)
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, newInvalidSchemaError(fmt.Sprintf("unable to stat referenced file %q: %v", clean, err), err)
+		return nil, newInvalidSchemaError("unable to stat referenced local file", nil)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, newInvalidSchemaError(fmt.Sprintf("referenced file %q is not a regular file", clean), nil)
+		return nil, newInvalidSchemaError("referenced local path is not a regular file", nil)
 	}
-	if info.Size() > l.limits.MaxDocumentBytes {
-		return nil, fmt.Errorf("%w: file %q exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, clean, l.limits.MaxDocumentBytes)
+	remaining := l.limits.MaxDocumentBytes - l.totalBytes
+	if info.Size() > remaining {
+		return nil, fmt.Errorf("%w: referenced file exceeds cumulative MaxDocumentBytes (%d)", ErrLimitExceeded, l.limits.MaxDocumentBytes)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, l.limits.MaxDocumentBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, remaining+1))
 	if err != nil {
-		return nil, newInvalidSchemaError(fmt.Sprintf("unable to read referenced file %q: %v", clean, err), err)
+		return nil, newInvalidSchemaError("unable to read referenced local file", nil)
 	}
-	if int64(len(data)) > l.limits.MaxDocumentBytes {
-		return nil, fmt.Errorf("%w: file %q exceeds MaxDocumentBytes (%d)", ErrLimitExceeded, clean, l.limits.MaxDocumentBytes)
+	if int64(len(data)) > remaining {
+		return nil, fmt.Errorf("%w: referenced file exceeds cumulative MaxDocumentBytes (%d)", ErrLimitExceeded, l.limits.MaxDocumentBytes)
 	}
 	return data, nil
 }
@@ -150,11 +172,14 @@ func (l *docLoader) loadFileMap(relSlash string) (*orderedMap, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := l.chargeBytes(int64(len(raw))); err != nil {
+		return nil, err
+	}
 	var parsed *orderedMap
 	if strings.HasSuffix(strings.ToLower(clean), ".json") {
-		parsed, err = parseJSONDocument(raw, l.limits)
+		parsed, err = parseJSONDocument(raw, l.limits, &l.totalNodes)
 	} else {
-		parsed, err = parseYAMLDocument(raw, l.limits)
+		parsed, err = parseYAMLDocument(raw, l.limits, &l.totalNodes)
 	}
 	if err != nil {
 		return nil, err
@@ -174,24 +199,28 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		},
 	}
 
-	if v, ok := root.get("openapi"); ok {
-		if s, ok := v.(string); ok {
-			doc.OpenAPI = s
+	if v, ok := root.get("openapi"); ok && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, newInvalidSchemaError("openapi version field must be a string", nil)
 		}
+		doc.OpenAPI = s
 	}
 	if doc.OpenAPI != "" && !strings.HasPrefix(doc.OpenAPI, "3.0.") && !strings.HasPrefix(doc.OpenAPI, "3.1.") && doc.OpenAPI != "3.0" && doc.OpenAPI != "3.1" {
 		return nil, newInvalidSchemaError(fmt.Sprintf("unsupported OpenAPI version %q (expected 3.0.x or 3.1.x)", doc.OpenAPI), nil)
 	}
 
-	if v, ok := root.get("info"); ok {
-		if m, ok := v.(*orderedMap); ok {
-			doc.Info.Title = getString(m, "title")
-			doc.Info.Description = getString(m, "description")
-			doc.Info.Version = getString(m, "version")
+	if v, ok := root.get("info"); ok && v != nil {
+		m, ok := v.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("info must be an object", nil)
 		}
+		doc.Info.Title = getString(m, "title")
+		doc.Info.Description = getString(m, "description")
+		doc.Info.Version = getString(m, "version")
 	}
 
-	if v, ok := root.get("servers"); ok {
+	if v, ok := root.get("servers"); ok && v != nil {
 		servers, err := l.parseServers(v)
 		if err != nil {
 			return nil, err
@@ -203,7 +232,7 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		doc.Servers = []Server{{URL: "/"}}
 	}
 
-	if v, ok := root.get("security"); ok {
+	if v, ok := root.get("security"); ok && v != nil {
 		sec, err := l.parseSecurityRequirements(v)
 		if err != nil {
 			return nil, err
@@ -211,52 +240,118 @@ func (l *docLoader) compileRoot(root *orderedMap, rootFileRel string) (*Document
 		doc.Security = sec
 	}
 
-	if v, ok := root.get("components"); ok {
-		if comp, ok := v.(*orderedMap); ok {
-			if ssRaw, ok := comp.get("securitySchemes"); ok {
-				if ssMap, ok := ssRaw.(*orderedMap); ok {
-					for _, name := range ssMap.keys {
-						resolved, _, err := l.resolveIfRef(ssMap.values[name], rootFileRel, nil, 0)
-						if err != nil {
-							return nil, err
-						}
-						ss, err := l.parseSecurityScheme(resolved)
-						if err != nil {
-							return nil, err
-						}
-						doc.Components.SecuritySchemes[name] = ss
-					}
-				}
-			}
-			if schRaw, ok := comp.get("schemas"); ok {
-				if schMap, ok := schRaw.(*orderedMap); ok {
-					for _, name := range schMap.keys {
-						ptr := "#/components/schemas/" + escapeJSONPointerToken(name)
-						s, err := l.parseSchema(schMap.values[name], rootFileRel, rootFileRel+ptr, nil, 0)
-						if err != nil {
-							return nil, err
-						}
-						doc.Components.Schemas[name] = s
-					}
-				}
-			}
+	if v, ok := root.get("components"); ok && v != nil {
+		comp, ok := v.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("components must be an object", nil)
 		}
-	}
-
-	if v, ok := root.get("paths"); ok {
-		if pathsMap, ok := v.(*orderedMap); ok {
-			for _, p := range pathsMap.keys {
-				pi, err := l.parsePathItem(pathsMap.values[p], rootFileRel, nil, 0)
+		if ssRaw, ok := comp.get("securitySchemes"); ok && ssRaw != nil {
+			ssMap, ok := ssRaw.(*orderedMap)
+			if !ok {
+				return nil, newInvalidSchemaError("components.securitySchemes must be an object", nil)
+			}
+			for _, name := range ssMap.keys {
+				resolved, _, _, _, err := l.resolveIfRef(ssMap.values[name], rootFileRel, nil, 0)
 				if err != nil {
 					return nil, err
 				}
-				doc.PathOrder = append(doc.PathOrder, p)
-				doc.Paths[p] = pi
+				ss, err := l.parseSecurityScheme(name, resolved)
+				if err != nil {
+					return nil, err
+				}
+				doc.Components.SecuritySchemes[name] = ss
+			}
+		}
+		if schRaw, ok := comp.get("schemas"); ok && schRaw != nil {
+			schMap, ok := schRaw.(*orderedMap)
+			if !ok {
+				return nil, newInvalidSchemaError("components.schemas must be an object", nil)
+			}
+			for _, name := range schMap.keys {
+				ptr := "#/components/schemas/" + escapeJSONPointerToken(name)
+				s, err := l.parseSchema(schMap.values[name], rootFileRel, rootFileRel+ptr, nil, 0)
+				if err != nil {
+					return nil, err
+				}
+				doc.Components.Schemas[name] = s
 			}
 		}
 	}
 
+	if v, ok := root.get("paths"); ok && v != nil {
+		pathsMap, ok := v.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("paths must be an object", nil)
+		}
+		for _, p := range pathsMap.keys {
+			pi, err := l.parsePathItem(pathsMap.values[p], rootFileRel, nil, 0)
+			if err != nil {
+				return nil, err
+			}
+			doc.PathOrder = append(doc.PathOrder, p)
+			doc.Paths[p] = pi
+		}
+	}
+
+	if err := validateDocumentSecurityRequirements(doc); err != nil {
+		return nil, err
+	}
+
 	return doc, nil
+}
+
+func validateDocumentSecurityRequirements(doc *Document) error {
+	if doc == nil {
+		return nil
+	}
+	checkReqs := func(reqs []SecurityRequirement) error {
+		for _, req := range reqs {
+			for schemeName := range req {
+				ss, ok := doc.Components.SecuritySchemes[schemeName]
+				if !ok || ss == nil {
+					return newInvalidSchemaError(fmt.Sprintf("Mentioned security scheme '%s' not found in the given spec", schemeName), nil)
+				}
+				if err := validateSecuritySchemeDefinition(schemeName, ss); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := checkReqs(doc.Security); err != nil {
+		return err
+	}
+	for _, pi := range doc.Paths {
+		if pi == nil {
+			continue
+		}
+		for _, op := range pi.Operations {
+			if op == nil {
+				continue
+			}
+			if err := checkReqs(op.Security); err != nil {
+				return err
+			}
+			for _, cb := range op.Callbacks {
+				if cb == nil {
+					continue
+				}
+				for _, cbPI := range cb.Expressions {
+					if cbPI == nil {
+						continue
+					}
+					for _, cbOp := range cbPI.Operations {
+						if cbOp != nil {
+							if err := checkReqs(cbOp.Security); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // resolveRef resolves a single $ref string (local "#..." or relative file
@@ -273,7 +368,7 @@ func (l *docLoader) resolveRef(ref string, curFile string, stack map[string]bool
 
 	// Reject any URI scheme (http:, https:, file:, ftp:, data:, etc.) or protocol-relative URLs.
 	if hasURIScheme(ref) || strings.HasPrefix(ref, "//") {
-		return nil, "", "", newInvalidSchemaError(fmt.Sprintf("remote or schemed $ref %q is not allowed", ref), nil)
+		return nil, "", "", newInvalidSchemaError("remote or schemed $ref is not allowed", nil)
 	}
 
 	filePart := ""
@@ -289,10 +384,10 @@ func (l *docLoader) resolveRef(ref string, curFile string, stack map[string]bool
 	targetFile := curFile
 	if filePart != "" {
 		if l.root == nil {
-			return nil, "", "", newInvalidSchemaError(fmt.Sprintf("external file $ref %q is not allowed without AllowedRefDir", ref), nil)
+			return nil, "", "", newInvalidSchemaError("external file $ref is not allowed without AllowedRefDir", nil)
 		}
 		if strings.HasPrefix(filePart, "/") || filepath.IsAbs(filePart) {
-			return nil, "", "", newInvalidSchemaError(fmt.Sprintf("absolute file $ref %q is not allowed", ref), nil)
+			return nil, "", "", newInvalidSchemaError("absolute file $ref is not allowed", nil)
 		}
 		baseDir := path.Dir(curFile)
 		if curFile == "" || baseDir == "." {
@@ -301,13 +396,13 @@ func (l *docLoader) resolveRef(ref string, curFile string, stack map[string]bool
 			targetFile = path.Clean(path.Join(baseDir, filePart))
 		}
 		if targetFile == ".." || strings.HasPrefix(targetFile, "../") || strings.HasPrefix(targetFile, "/") {
-			return nil, "", "", newInvalidSchemaError(fmt.Sprintf("$ref %q escapes AllowedRefDir", ref), nil)
+			return nil, "", "", newInvalidSchemaError("$ref escapes AllowedRefDir", nil)
 		}
 	}
 
 	canonicalKey := targetFile + fragPart
 	if stack != nil && stack[canonicalKey] {
-		return nil, "", "", newInvalidSchemaError(fmt.Sprintf("cyclic $ref detected at %q", canonicalKey), nil)
+		return nil, "", canonicalKey, fmt.Errorf("%w: %w", ErrInvalidSchema, errCyclicRef)
 	}
 
 	targetDoc, err := l.getFileRoot(targetFile)
@@ -318,7 +413,7 @@ func (l *docLoader) resolveRef(ref string, curFile string, stack map[string]bool
 	pointerStr := strings.TrimPrefix(fragPart, "#")
 	val, err := resolveJSONPointer(targetDoc, pointerStr)
 	if err != nil {
-		return nil, "", "", newInvalidSchemaError(fmt.Sprintf("unable to resolve $ref %q: %v", ref, err), err)
+		return nil, "", "", newInvalidSchemaError("unable to resolve $ref pointer", nil)
 	}
 
 	return val, targetFile, canonicalKey, nil
@@ -331,24 +426,24 @@ func (l *docLoader) getFileRoot(fileKey string) (*orderedMap, error) {
 	return l.loadFileMap(fileKey)
 }
 
-func (l *docLoader) resolveIfRef(v any, curFile string, stack map[string]bool, depth int) (any, string, error) {
+func (l *docLoader) resolveIfRef(v any, curFile string, stack map[string]bool, depth int) (any, string, map[string]bool, int, error) {
 	for {
 		m, ok := v.(*orderedMap)
 		if !ok {
-			return v, curFile, nil
+			return v, curFile, stack, depth, nil
 		}
 		refRaw, hasRef := m.get("$ref")
 		if !hasRef {
-			return v, curFile, nil
+			return v, curFile, stack, depth, nil
 		}
 		refStr, ok := refRaw.(string)
 		if !ok {
-			return nil, "", newInvalidSchemaError("$ref must be a string", nil)
+			return nil, "", nil, depth, newInvalidSchemaError("$ref must be a string", nil)
 		}
 		nextStack := copyStack(stack)
 		targetVal, targetFile, canonicalKey, err := l.resolveRef(refStr, curFile, nextStack, depth)
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, depth, err
 		}
 		nextStack[canonicalKey] = true
 		v = targetVal
@@ -363,7 +458,7 @@ func resolveJSONPointer(root any, pointer string) (any, error) {
 		return root, nil
 	}
 	if !strings.HasPrefix(pointer, "/") {
-		return nil, fmt.Errorf("JSON pointer %q must start with '/'", pointer)
+		return nil, fmt.Errorf("JSON pointer must start with '/'")
 	}
 	ptr, err := jsonschema.ParseJSONPointer("#" + pointer)
 	if err != nil {
@@ -375,23 +470,23 @@ func resolveJSONPointer(root any, pointer string) (any, error) {
 		case *orderedMap:
 			next, ok := node.get(token)
 			if !ok {
-				return nil, fmt.Errorf("pointer token %q not found", token)
+				return nil, fmt.Errorf("pointer token not found")
 			}
 			cur = next
 		case map[string]any:
 			next, ok := node[token]
 			if !ok {
-				return nil, fmt.Errorf("pointer token %q not found", token)
+				return nil, fmt.Errorf("pointer token not found")
 			}
 			cur = next
 		case []any:
 			idx, err := strconv.Atoi(token)
 			if err != nil || idx < 0 || idx >= len(node) {
-				return nil, fmt.Errorf("array index %q out of bounds", token)
+				return nil, fmt.Errorf("array index out of bounds")
 			}
 			cur = node[idx]
 		default:
-			return nil, fmt.Errorf("cannot traverse token %q into %T", token, cur)
+			return nil, fmt.Errorf("cannot traverse pointer token")
 		}
 	}
 	return cur, nil
@@ -438,31 +533,41 @@ func copyStack(src map[string]bool) map[string]bool {
 func (l *docLoader) parseServers(v any) ([]Server, error) {
 	arr, ok := v.([]any)
 	if !ok {
-		return nil, nil
+		return nil, newInvalidSchemaError("servers must be an array", nil)
 	}
 	out := make([]Server, 0, len(arr))
 	for _, item := range arr {
 		m, ok := item.(*orderedMap)
 		if !ok {
-			continue
+			return nil, newInvalidSchemaError("server entry must be an object", nil)
 		}
 		s := Server{
 			URL:         getString(m, "url"),
 			Description: getString(m, "description"),
 		}
-		if varsRaw, ok := m.get("variables"); ok {
-			if varsMap, ok := varsRaw.(*orderedMap); ok {
-				s.Variables = make(map[string]ServerVariable, len(varsMap.keys))
-				for _, k := range varsMap.keys {
-					if vm, ok := varsMap.values[k].(*orderedMap); ok {
-						sv := ServerVariable{
-							Default:     getString(vm, "default"),
-							Description: getString(vm, "description"),
-							Enum:        getStringSlice(vm, "enum"),
-						}
-						s.Variables[k] = sv
-					}
+		if varsRaw, ok := m.get("variables"); ok && varsRaw != nil {
+			varsMap, ok := varsRaw.(*orderedMap)
+			if !ok {
+				return nil, newInvalidSchemaError("server variables must be an object", nil)
+			}
+			s.Variables = make(map[string]ServerVariable, len(varsMap.keys))
+			for _, k := range varsMap.keys {
+				vm, ok := varsMap.values[k].(*orderedMap)
+				if !ok {
+					return nil, newInvalidSchemaError("server variable entry must be an object", nil)
 				}
+				sv := ServerVariable{
+					Default:     getString(vm, "default"),
+					Description: getString(vm, "description"),
+				}
+				if enumRaw, ok := vm.get("enum"); ok && enumRaw != nil {
+					enumVals, err := requireStringSlice(enumRaw, "server variable enum")
+					if err != nil {
+						return nil, err
+					}
+					sv.Enum = enumVals
+				}
+				s.Variables[k] = sv
 			}
 		}
 		out = append(out, s)
@@ -483,31 +588,66 @@ func (l *docLoader) parseSecurityRequirements(v any) ([]SecurityRequirement, err
 		}
 		req := make(SecurityRequirement, len(m.keys))
 		for _, k := range m.keys {
-			req[k] = toStringSlice(m.values[k])
+			scopes, err := requireStringSlice(m.values[k], "security requirement scopes")
+			if err != nil {
+				return nil, err
+			}
+			req[k] = scopes
 		}
 		out = append(out, req)
 	}
 	return out, nil
 }
 
-func (l *docLoader) parseSecurityScheme(v any) (*SecurityScheme, error) {
+func (l *docLoader) parseSecurityScheme(name string, v any) (*SecurityScheme, error) {
 	m, ok := v.(*orderedMap)
 	if !ok {
 		return nil, newInvalidSchemaError("security scheme must be an object", nil)
 	}
-	return &SecurityScheme{
+	ss := &SecurityScheme{
 		Type:         getString(m, "type"),
 		Name:         getString(m, "name"),
 		In:           getString(m, "in"),
 		Scheme:       getString(m, "scheme"),
 		BearerFormat: getString(m, "bearerFormat"),
-	}, nil
+	}
+	if err := validateSecuritySchemeDefinition(name, ss); err != nil {
+		return nil, err
+	}
+	return ss, nil
+}
+
+func validateSecuritySchemeDefinition(name string, ss *SecurityScheme) error {
+	if ss == nil {
+		return newInvalidSchemaError(fmt.Sprintf("security scheme %q is nil", name), nil)
+	}
+	switch ss.Type {
+	case "http":
+		switch strings.ToLower(ss.Scheme) {
+		case "basic", "bearer":
+			return nil
+		default:
+			return newInvalidSchemaError(fmt.Sprintf("unsupported HTTP security scheme %q for %q (supported: basic, bearer)", ss.Scheme, name), nil)
+		}
+	case "apiKey":
+		if strings.TrimSpace(ss.Name) == "" {
+			return newInvalidSchemaError(fmt.Sprintf("apiKey security scheme %q must declare a non-empty name", name), nil)
+		}
+		switch ss.In {
+		case "header", "query", "cookie":
+			return nil
+		default:
+			return newInvalidSchemaError(fmt.Sprintf("unsupported apiKey location %q for %q (supported: header, query, cookie)", ss.In, name), nil)
+		}
+	default:
+		return newInvalidSchemaError(fmt.Sprintf("unsupported security scheme type %q for %q (supported: http, apiKey)", ss.Type, name), nil)
+	}
 }
 
 var httpOperationMethods = []string{"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 
 func (l *docLoader) parsePathItem(v any, curFile string, stack map[string]bool, depth int) (*PathItem, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -520,15 +660,15 @@ func (l *docLoader) parsePathItem(v any, curFile string, stack map[string]bool, 
 		Description: getString(m, "description"),
 		Operations:  make(map[string]*Operation),
 	}
-	if sRaw, ok := m.get("servers"); ok {
+	if sRaw, ok := m.get("servers"); ok && sRaw != nil {
 		servers, err := l.parseServers(sRaw)
 		if err != nil {
 			return nil, err
 		}
 		pi.Servers = servers
 	}
-	if pRaw, ok := m.get("parameters"); ok {
-		params, err := l.parseParameters(pRaw, file, stack, depth)
+	if pRaw, ok := m.get("parameters"); ok && pRaw != nil {
+		params, err := l.parseParameters(pRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -536,7 +676,7 @@ func (l *docLoader) parsePathItem(v any, curFile string, stack map[string]bool, 
 	}
 	for _, method := range httpOperationMethods {
 		if opRaw, ok := m.get(method); ok && opRaw != nil {
-			op, err := l.parseOperation(opRaw, file, stack, depth)
+			op, err := l.parseOperation(opRaw, file, nextStack, nextDepth)
 			if err != nil {
 				return nil, err
 			}
@@ -547,7 +687,7 @@ func (l *docLoader) parsePathItem(v any, curFile string, stack map[string]bool, 
 }
 
 func (l *docLoader) parseOperation(v any, curFile string, stack map[string]bool, depth int) (*Operation, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -562,47 +702,51 @@ func (l *docLoader) parseOperation(v any, curFile string, stack map[string]bool,
 		Responses:   make(map[string]*Response),
 		Callbacks:   make(map[string]*Callback),
 	}
-	if sRaw, ok := m.get("servers"); ok {
+	if sRaw, ok := m.get("servers"); ok && sRaw != nil {
 		servers, err := l.parseServers(sRaw)
 		if err != nil {
 			return nil, err
 		}
 		op.Servers = servers
 	}
-	if pRaw, ok := m.get("parameters"); ok {
-		params, err := l.parseParameters(pRaw, file, stack, depth)
+	if pRaw, ok := m.get("parameters"); ok && pRaw != nil {
+		params, err := l.parseParameters(pRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		op.Parameters = params
 	}
 	if rbRaw, ok := m.get("requestBody"); ok && rbRaw != nil {
-		rb, err := l.parseRequestBody(rbRaw, file, stack, depth)
+		rb, err := l.parseRequestBody(rbRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		op.RequestBody = rb
 	}
-	if respRaw, ok := m.get("responses"); ok {
-		if respMap, ok := respRaw.(*orderedMap); ok {
-			for _, code := range respMap.keys {
-				resp, err := l.parseResponse(respMap.values[code], file, stack, depth)
-				if err != nil {
-					return nil, err
-				}
-				op.Responses[code] = resp
+	if respRaw, ok := m.get("responses"); ok && respRaw != nil {
+		respMap, ok := respRaw.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("responses must be an object", nil)
+		}
+		for _, code := range respMap.keys {
+			resp, err := l.parseResponse(respMap.values[code], file, nextStack, nextDepth)
+			if err != nil {
+				return nil, err
 			}
+			op.Responses[code] = resp
 		}
 	}
-	if cbRaw, ok := m.get("callbacks"); ok {
-		if cbMap, ok := cbRaw.(*orderedMap); ok {
-			for _, cbName := range cbMap.keys {
-				cb, err := l.parseCallback(cbMap.values[cbName], file, stack, depth)
-				if err != nil {
-					return nil, err
-				}
-				op.Callbacks[cbName] = cb
+	if cbRaw, ok := m.get("callbacks"); ok && cbRaw != nil {
+		cbMap, ok := cbRaw.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("callbacks must be an object", nil)
+		}
+		for _, cbName := range cbMap.keys {
+			cb, err := l.parseCallback(cbMap.values[cbName], file, nextStack, nextDepth)
+			if err != nil {
+				return nil, err
 			}
+			op.Callbacks[cbName] = cb
 		}
 	}
 	if secRaw, ok := m.get("security"); ok && secRaw != nil {
@@ -616,7 +760,7 @@ func (l *docLoader) parseOperation(v any, curFile string, stack map[string]bool,
 }
 
 func (l *docLoader) parseCallback(v any, curFile string, stack map[string]bool, depth int) (*Callback, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +775,7 @@ func (l *docLoader) parseCallback(v any, curFile string, stack map[string]bool, 
 		if strings.HasPrefix(expr, "x-") {
 			continue
 		}
-		pi, err := l.parsePathItem(m.values[expr], file, stack, depth)
+		pi, err := l.parsePathItem(m.values[expr], file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -644,7 +788,7 @@ func (l *docLoader) parseCallback(v any, curFile string, stack map[string]bool, 
 func (l *docLoader) parseParameters(v any, curFile string, stack map[string]bool, depth int) ([]*Parameter, error) {
 	arr, ok := v.([]any)
 	if !ok {
-		return nil, nil
+		return nil, newInvalidSchemaError("parameters must be an array", nil)
 	}
 	out := make([]*Parameter, 0, len(arr))
 	for _, item := range arr {
@@ -658,7 +802,7 @@ func (l *docLoader) parseParameters(v any, curFile string, stack map[string]bool
 }
 
 func (l *docLoader) parseParameter(v any, curFile string, stack map[string]bool, depth int) (*Parameter, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -666,13 +810,25 @@ func (l *docLoader) parseParameter(v any, curFile string, stack map[string]bool,
 	if !ok {
 		return nil, newInvalidSchemaError("parameter must be an object", nil)
 	}
+	required, err := getStrictBool(m, "required")
+	if err != nil {
+		return nil, err
+	}
+	allowEmpty, err := getStrictBool(m, "allowEmptyValue")
+	if err != nil {
+		return nil, err
+	}
+	explode, err := getStrictBoolPtr(m, "explode")
+	if err != nil {
+		return nil, err
+	}
 	p := &Parameter{
 		Name:            getString(m, "name"),
 		In:              getString(m, "in"),
-		Required:        getBool(m, "required"),
-		AllowEmptyValue: getBool(m, "allowEmptyValue"),
+		Required:        required,
+		AllowEmptyValue: allowEmpty,
 		Style:           getString(m, "style"),
-		Explode:         getBoolPtr(m, "explode"),
+		Explode:         explode,
 		Content:         make(map[string]*MediaType),
 	}
 	// Apply OpenAPI 3.0 default style and explode matching cebe/php-openapi.
@@ -693,14 +849,14 @@ func (l *docLoader) parseParameter(v any, curFile string, stack map[string]bool,
 	}
 
 	if sRaw, ok := m.get("schema"); ok && sRaw != nil {
-		s, err := l.parseSchema(sRaw, file, "", stack, depth)
+		s, err := l.parseSchema(sRaw, file, "", nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		p.Schema = s
 	}
 	if cRaw, ok := m.get("content"); ok && cRaw != nil {
-		content, err := l.parseContent(cRaw, file, stack, depth)
+		content, err := l.parseContent(cRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -710,7 +866,7 @@ func (l *docLoader) parseParameter(v any, curFile string, stack map[string]bool,
 }
 
 func (l *docLoader) parseHeader(v any, curFile string, stack map[string]bool, depth int) (*Header, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -718,10 +874,18 @@ func (l *docLoader) parseHeader(v any, curFile string, stack map[string]bool, de
 	if !ok {
 		return nil, newInvalidSchemaError("header must be an object", nil)
 	}
+	required, err := getStrictBool(m, "required")
+	if err != nil {
+		return nil, err
+	}
+	explode, err := getStrictBoolPtr(m, "explode")
+	if err != nil {
+		return nil, err
+	}
 	h := &Header{
-		Required: getBool(m, "required"),
+		Required: required,
 		Style:    getString(m, "style"),
-		Explode:  getBoolPtr(m, "explode"),
+		Explode:  explode,
 		Content:  make(map[string]*MediaType),
 	}
 	if h.Style == "" {
@@ -732,14 +896,14 @@ func (l *docLoader) parseHeader(v any, curFile string, stack map[string]bool, de
 		h.Explode = &f
 	}
 	if sRaw, ok := m.get("schema"); ok && sRaw != nil {
-		s, err := l.parseSchema(sRaw, file, "", stack, depth)
+		s, err := l.parseSchema(sRaw, file, "", nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		h.Schema = s
 	}
 	if cRaw, ok := m.get("content"); ok && cRaw != nil {
-		content, err := l.parseContent(cRaw, file, stack, depth)
+		content, err := l.parseContent(cRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -749,7 +913,7 @@ func (l *docLoader) parseHeader(v any, curFile string, stack map[string]bool, de
 }
 
 func (l *docLoader) parseRequestBody(v any, curFile string, stack map[string]bool, depth int) (*RequestBody, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -757,13 +921,17 @@ func (l *docLoader) parseRequestBody(v any, curFile string, stack map[string]boo
 	if !ok {
 		return nil, newInvalidSchemaError("requestBody must be an object", nil)
 	}
+	required, err := getStrictBool(m, "required")
+	if err != nil {
+		return nil, err
+	}
 	rb := &RequestBody{
 		Description: getString(m, "description"),
-		Required:    getBool(m, "required"),
+		Required:    required,
 		Content:     make(map[string]*MediaType),
 	}
 	if cRaw, ok := m.get("content"); ok && cRaw != nil {
-		content, err := l.parseContent(cRaw, file, stack, depth)
+		content, err := l.parseContent(cRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -773,7 +941,7 @@ func (l *docLoader) parseRequestBody(v any, curFile string, stack map[string]boo
 }
 
 func (l *docLoader) parseResponse(v any, curFile string, stack map[string]bool, depth int) (*Response, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -787,18 +955,20 @@ func (l *docLoader) parseResponse(v any, curFile string, stack map[string]bool, 
 		Content:     make(map[string]*MediaType),
 	}
 	if hRaw, ok := m.get("headers"); ok && hRaw != nil {
-		if hMap, ok := hRaw.(*orderedMap); ok {
-			for _, name := range hMap.keys {
-				h, err := l.parseHeader(hMap.values[name], file, stack, depth)
-				if err != nil {
-					return nil, err
-				}
-				resp.Headers[name] = h
+		hMap, ok := hRaw.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("response headers must be an object", nil)
+		}
+		for _, name := range hMap.keys {
+			h, err := l.parseHeader(hMap.values[name], file, nextStack, nextDepth)
+			if err != nil {
+				return nil, err
 			}
+			resp.Headers[name] = h
 		}
 	}
 	if cRaw, ok := m.get("content"); ok && cRaw != nil {
-		content, err := l.parseContent(cRaw, file, stack, depth)
+		content, err := l.parseContent(cRaw, file, nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
@@ -824,7 +994,7 @@ func (l *docLoader) parseContent(v any, curFile string, stack map[string]bool, d
 }
 
 func (l *docLoader) parseMediaType(v any, curFile string, stack map[string]bool, depth int) (*MediaType, error) {
-	resolved, file, err := l.resolveIfRef(v, curFile, stack, depth)
+	resolved, file, nextStack, nextDepth, err := l.resolveIfRef(v, curFile, stack, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -836,21 +1006,23 @@ func (l *docLoader) parseMediaType(v any, curFile string, stack map[string]bool,
 		Encoding: make(map[string]*Encoding),
 	}
 	if sRaw, ok := m.get("schema"); ok && sRaw != nil {
-		s, err := l.parseSchema(sRaw, file, "", stack, depth)
+		s, err := l.parseSchema(sRaw, file, "", nextStack, nextDepth)
 		if err != nil {
 			return nil, err
 		}
 		mt.Schema = s
 	}
 	if eRaw, ok := m.get("encoding"); ok && eRaw != nil {
-		if eMap, ok := eRaw.(*orderedMap); ok {
-			for _, partName := range eMap.keys {
-				enc, err := l.parseEncoding(eMap.values[partName], file, stack, depth)
-				if err != nil {
-					return nil, err
-				}
-				mt.Encoding[partName] = enc
+		eMap, ok := eRaw.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("encoding must be an object", nil)
+		}
+		for _, partName := range eMap.keys {
+			enc, err := l.parseEncoding(eMap.values[partName], file, nextStack, nextDepth)
+			if err != nil {
+				return nil, err
 			}
+			mt.Encoding[partName] = enc
 		}
 	}
 	return mt, nil
@@ -861,22 +1033,32 @@ func (l *docLoader) parseEncoding(v any, curFile string, stack map[string]bool, 
 	if !ok {
 		return nil, newInvalidSchemaError("encoding must be an object", nil)
 	}
+	explode, err := getStrictBoolPtr(m, "explode")
+	if err != nil {
+		return nil, err
+	}
+	allowReserved, err := getStrictBool(m, "allowReserved")
+	if err != nil {
+		return nil, err
+	}
 	enc := &Encoding{
 		ContentType:   getString(m, "contentType"),
 		Style:         getString(m, "style"),
-		Explode:       getBoolPtr(m, "explode"),
-		AllowReserved: getBool(m, "allowReserved"),
+		Explode:       explode,
+		AllowReserved: allowReserved,
 		Headers:       make(map[string]*Header),
 	}
 	if hRaw, ok := m.get("headers"); ok && hRaw != nil {
-		if hMap, ok := hRaw.(*orderedMap); ok {
-			for _, name := range hMap.keys {
-				h, err := l.parseHeader(hMap.values[name], curFile, stack, depth)
-				if err != nil {
-					return nil, err
-				}
-				enc.Headers[name] = h
+		hMap, ok := hRaw.(*orderedMap)
+		if !ok {
+			return nil, newInvalidSchemaError("encoding headers must be an object", nil)
+		}
+		for _, name := range hMap.keys {
+			h, err := l.parseHeader(hMap.values[name], curFile, stack, depth)
+			if err != nil {
+				return nil, err
 			}
+			enc.Headers[name] = h
 		}
 	}
 	return enc, nil
@@ -894,23 +1076,31 @@ func (l *docLoader) parseSchema(v any, curFile string, memoKey string, stack map
 		return nil, newInvalidSchemaError(fmt.Sprintf("schema must be an object or boolean, got %T", v), nil)
 	}
 
-	// Handle $ref (including memoization for recursive schemas and OpenAPI 3.1 sibling keywords).
+	// Handle $ref (with strict cycle vs limit handling and conjunctive OpenAPI 3.1 sibling keywords).
 	if refRaw, hasRef := m.get("$ref"); hasRef {
 		refStr, ok := refRaw.(string)
 		if !ok {
 			return nil, newInvalidSchemaError("$ref must be a string", nil)
 		}
-		// Check if memoized already (breaks recursive schema graphs cleanly without infinite recursion).
+		hasSiblings := len(m.keys) > 1
 		resolvedVal, targetFile, canonicalKey, err := l.resolveRef(refStr, curFile, stack, depth)
 		if err != nil {
-			// If a cyclic $ref points to an already-allocated memoized schema node (e.g. Node.next -> Node),
-			// return that shared pointer instead of failing.
-			if existing := l.lookupMemoizedCycle(refStr, curFile); existing != nil {
-				return existing, nil
+			// ONLY fall back to a memoized recursive schema node on an explicit
+			// errCyclicRef (never on ErrLimitExceeded or policy errors!).
+			if errors.Is(err, errCyclicRef) {
+				if existing := l.schemas[canonicalKey]; existing != nil {
+					if !hasSiblings {
+						return existing, nil
+					}
+					siblingSchema := &Schema{}
+					if err := l.populateSchemaFields(siblingSchema, m, curFile, stack, depth); err != nil {
+						return nil, err
+					}
+					return combineRefAndSibling(existing, siblingSchema), nil
+				}
 			}
 			return nil, err
 		}
-		hasSiblings := len(m.keys) > 1
 		if !hasSiblings {
 			if cached, ok := l.schemas[canonicalKey]; ok {
 				return cached, nil
@@ -925,12 +1115,14 @@ func (l *docLoader) parseSchema(v any, curFile string, memoKey string, stack map
 		if !hasSiblings {
 			return targetSchema, nil
 		}
-		// OpenAPI 3.1 sibling keywords alongside $ref: apply siblings onto a shallow copy.
-		clone := *targetSchema
-		if err := l.populateSchemaFields(&clone, m, curFile, stack, depth); err != nil {
+		// OpenAPI 3.1 sibling keywords alongside $ref MUST be evaluated
+		// conjunctively so siblings can only further constrain, never weaken,
+		// the referenced schema.
+		siblingSchema := &Schema{}
+		if err := l.populateSchemaFields(siblingSchema, m, curFile, stack, depth); err != nil {
 			return nil, err
 		}
-		return &clone, nil
+		return combineRefAndSibling(targetSchema, siblingSchema), nil
 	}
 
 	if memoKey != "" {
@@ -951,28 +1143,12 @@ func (l *docLoader) parseSchema(v any, curFile string, memoKey string, stack map
 	return s, nil
 }
 
-func (l *docLoader) lookupMemoizedCycle(ref string, curFile string) *Schema {
-	if hasURIScheme(ref) || strings.HasPrefix(ref, "//") {
-		return nil
+// combineRefAndSibling builds a conjunctive schema evaluating both the $ref
+// target and sibling keywords.
+func combineRefAndSibling(target, sibling *Schema) *Schema {
+	return &Schema{
+		AllOf: []*Schema{target, sibling},
 	}
-	filePart := ""
-	fragPart := "#"
-	if idx := strings.IndexByte(ref, '#'); idx >= 0 {
-		filePart = ref[:idx]
-		fragPart = ref[idx:]
-	} else {
-		filePart = ref
-	}
-	targetFile := curFile
-	if filePart != "" {
-		baseDir := path.Dir(curFile)
-		if curFile == "" || baseDir == "." {
-			targetFile = path.Clean(filePart)
-		} else {
-			targetFile = path.Clean(path.Join(baseDir, filePart))
-		}
-	}
-	return l.schemas[targetFile+fragPart]
 }
 
 func (l *docLoader) populateSchemaFields(s *Schema, m *orderedMap, curFile string, stack map[string]bool, depth int) error {
@@ -997,22 +1173,32 @@ func (l *docLoader) populateSchemaFields(s *Schema, m *orderedMap, curFile strin
 		}
 	}
 
-	if v, ok := m.get("format"); ok {
-		if str, ok := v.(string); ok {
-			s.Format = str
+	if v, ok := m.get("format"); ok && v != nil {
+		str, ok := v.(string)
+		if !ok {
+			return newInvalidSchemaError("format must be a string", nil)
 		}
+		s.Format = str
 	}
-	if b := getBoolPtr(m, "nullable"); b != nil {
+	if b, err := getStrictBoolPtr(m, "nullable"); err != nil {
+		return err
+	} else if b != nil {
 		s.Nullable = b
 	}
-	if b := getBoolPtr(m, "readOnly"); b != nil {
-		s.ReadOnly = *b
+	if b, err := getStrictBool(m, "readOnly"); err != nil {
+		return err
+	} else {
+		s.ReadOnly = b
 	}
-	if b := getBoolPtr(m, "writeOnly"); b != nil {
-		s.WriteOnly = *b
+	if b, err := getStrictBool(m, "writeOnly"); err != nil {
+		return err
+	} else {
+		s.WriteOnly = b
 	}
-	if b := getBoolPtr(m, "deprecated"); b != nil {
-		s.Deprecated = *b
+	if b, err := getStrictBool(m, "deprecated"); err != nil {
+		return err
+	} else {
+		s.Deprecated = b
 	}
 
 	if f, ok, err := getFloatPtr(m, "multipleOf"); err != nil {
@@ -1083,7 +1269,9 @@ func (l *docLoader) populateSchemaFields(s *Schema, m *orderedMap, curFile strin
 	} else if ok {
 		s.MinItems = n
 	}
-	if b := getBoolPtr(m, "uniqueItems"); b != nil {
+	if b, err := getStrictBoolPtr(m, "uniqueItems"); err != nil {
+		return err
+	} else if b != nil {
 		s.UniqueItems = b
 	}
 	if v, ok := m.get("items"); ok && v != nil {
@@ -1227,22 +1415,28 @@ func (l *docLoader) populateSchemaFields(s *Schema, m *orderedMap, curFile strin
 		s.Not = sub
 	}
 	if v, ok := m.get("discriminator"); ok && v != nil {
-		if dm, ok := v.(*orderedMap); ok {
-			d := &Discriminator{
-				PropertyName: getString(dm, "propertyName"),
-			}
-			if mpRaw, ok := dm.get("mapping"); ok {
-				if mpMap, ok := mpRaw.(*orderedMap); ok {
-					d.Mapping = make(map[string]string, len(mpMap.keys))
-					for _, k := range mpMap.keys {
-						if str, ok := mpMap.values[k].(string); ok {
-							d.Mapping[k] = str
-						}
-					}
-				}
-			}
-			s.Discriminator = d
+		dm, ok := v.(*orderedMap)
+		if !ok {
+			return newInvalidSchemaError("discriminator must be an object", nil)
 		}
+		d := &Discriminator{
+			PropertyName: getString(dm, "propertyName"),
+		}
+		if mpRaw, ok := dm.get("mapping"); ok && mpRaw != nil {
+			mpMap, ok := mpRaw.(*orderedMap)
+			if !ok {
+				return newInvalidSchemaError("discriminator.mapping must be an object", nil)
+			}
+			d.Mapping = make(map[string]string, len(mpMap.keys))
+			for _, k := range mpMap.keys {
+				str, ok := mpMap.values[k].(string)
+				if !ok {
+					return newInvalidSchemaError("discriminator.mapping values must be strings", nil)
+				}
+				d.Mapping[k] = str
+			}
+		}
+		s.Discriminator = d
 	}
 
 	return nil
@@ -1275,20 +1469,24 @@ func getString(m *orderedMap, key string) string {
 	return ""
 }
 
-func getBool(m *orderedMap, key string) bool {
-	b := getBoolPtr(m, key)
-	return b != nil && *b
+func getStrictBool(m *orderedMap, key string) (bool, error) {
+	b, err := getStrictBoolPtr(m, key)
+	if err != nil {
+		return false, err
+	}
+	return b != nil && *b, nil
 }
 
-func getBoolPtr(m *orderedMap, key string) *bool {
+func getStrictBoolPtr(m *orderedMap, key string) (*bool, error) {
 	v, ok := m.get(key)
 	if !ok || v == nil {
-		return nil
+		return nil, nil
 	}
-	if b, ok := v.(bool); ok {
-		return &b
+	b, ok := v.(bool)
+	if !ok {
+		return nil, newInvalidSchemaError(fmt.Sprintf("%s must be a boolean", key), nil)
 	}
-	return nil
+	return &b, nil
 }
 
 func getFloatPtr(m *orderedMap, key string) (*float64, bool, error) {
@@ -1308,8 +1506,13 @@ func getIntPtr(m *orderedMap, key string) (*int, bool, error) {
 	if !ok || v == nil {
 		return nil, false, nil
 	}
+	const maxInt = int64(^uint(0) >> 1)
+	const minInt = -maxInt - 1
 	switch x := v.(type) {
 	case int64:
+		if x > maxInt || x < minInt {
+			return nil, false, newInvalidSchemaError(fmt.Sprintf("%s integer out of platform range", key), nil)
+		}
 		n := int(x)
 		return &n, true, nil
 	case int:
@@ -1319,26 +1522,20 @@ func getIntPtr(m *orderedMap, key string) (*int, bool, error) {
 	}
 }
 
-func getStringSlice(m *orderedMap, key string) []string {
-	v, ok := m.get(key)
-	if !ok || v == nil {
-		return nil
-	}
-	return toStringSlice(v)
-}
-
-func toStringSlice(v any) []string {
+func requireStringSlice(v any, field string) ([]string, error) {
 	arr, ok := v.([]any)
 	if !ok {
-		return nil
+		return nil, newInvalidSchemaError(fmt.Sprintf("%s must be an array of strings", field), nil)
 	}
 	out := make([]string, 0, len(arr))
 	for _, item := range arr {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
+		s, ok := item.(string)
+		if !ok {
+			return nil, newInvalidSchemaError(fmt.Sprintf("%s entries must be strings", field), nil)
 		}
+		out = append(out, s)
 	}
-	return out
+	return out, nil
 }
 
 func asFloat64(v any) (float64, bool) {
@@ -1369,7 +1566,10 @@ func ParseSchemaFromYAML(raw []byte, limits ...Limits) (*Schema, error) {
 		return nil, err
 	}
 	defer loader.close()
-	root, err := parseYAMLDocument(raw, lim)
+	if err := loader.chargeBytes(int64(len(raw))); err != nil {
+		return nil, err
+	}
+	root, err := parseYAMLDocument(raw, lim, &loader.totalNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -1393,7 +1593,10 @@ func ParseSchemaFromJSON(raw []byte, limits ...Limits) (*Schema, error) {
 		return nil, err
 	}
 	defer loader.close()
-	root, err := parseJSONDocument(raw, lim)
+	if err := loader.chargeBytes(int64(len(raw))); err != nil {
+		return nil, err
+	}
+	root, err := parseJSONDocument(raw, lim, &loader.totalNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -1403,5 +1606,3 @@ func ParseSchemaFromJSON(raw []byte, limits ...Limits) (*Schema, error) {
 	}
 	return loader.parseSchema(root, "", "", nil, 0)
 }
-
-var _ = errors.Is // keep errors imported if needed

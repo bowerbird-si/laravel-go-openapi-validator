@@ -13,7 +13,7 @@ url = "https://github.com/thephpleague/openapi-psr7-validator"
 # The fixtures come from their owner, the Rust port of league/openapi-psr7-validator.
 # `scripts/kit parity sync` copies them into `path`; ability ids are shared.
 count = 137
-source = "github.com/bowerbird-si/laravel-rust-openapi-validator@79908d91ff1ab6e34c1bd08cf5afee385710d4bb:conformance/fixtures"
+source = "github.com/bowerbird-si/laravel-rust-openapi-validator@ce6e36beff06ad7b7a81c5edbc65c18694876d39:conformance/fixtures"
 path = "testdata/conformance"
 
 [parity]
@@ -67,13 +67,12 @@ tests = [
 
 [[ability]]
 id = "builder.from_schema"
-upstream = "ValidatorBuilder::fromSchema(OpenApi $schema)"
+upstream = "ValidatorBuilder::fromSchema(OpenApi $schema) (Go replaces PHP cebe SchemaFactory/setSchemaFactory with FromDocument and laravelopenapivalidator.FromBuilderDocument)"
 status = "covered"
 core = true
 tests = [
-  "conformance_test.go::TestPHPConformanceSchemaLoadingAndPaths",
-  "core_test.go::TestServerRequestValidationCoreFlows",
-  "testdata/conformance/schema-loading-and-paths.json#load-yaml-string-valid",
+  "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
+  "laravelopenapivalidator/adapter_test.go::TestLaravelMiddlewareAndBuilderIntegrationAndTestHelpers",
 ]
 
 [[ability]]
@@ -84,6 +83,8 @@ core = false
 tests = [
   "conformance_test.go::TestPHPConformanceSchemaLoadingAndPaths",
   "core_test.go::TestLocalFileRefAndCacheAndMiddleware",
+  "core_test.go::TestMemoryCacheExpiryAndConcurrentRefresh",
+  "security_test.go::TestSecurityCachePolicyIsolation",
   "testdata/conformance/schema-loading-and-paths.json#load-cache-hit-and-override-key",
 ]
 
@@ -94,6 +95,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestPHPConformanceBodiesAndResponses",
+  "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
   "core_test.go::TestResponseAndCallbackValidationAndBreadcrumbs",
   "testdata/conformance/bodies-and-responses.json#routed-server-request-valid",
   "testdata/conformance/bodies-and-responses.json#callback-request-valid",
@@ -204,6 +206,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestPHPConformanceBodiesAndResponses",
+  "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
   "testdata/conformance/bodies-and-responses.json#routed-server-request-valid",
 ]
 
@@ -228,6 +231,7 @@ status = "covered"
 core = false
 tests = [
   "conformance_test.go::TestPHPConformanceBodiesAndResponses",
+  "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
   "testdata/conformance/bodies-and-responses.json#callback-request-valid",
   "testdata/conformance/bodies-and-responses.json#callback-missing-fails",
 ]
@@ -239,6 +243,7 @@ status = "covered"
 core = false
 tests = [
   "conformance_test.go::TestPHPConformanceBodiesAndResponses",
+  "core_test.go::TestBuilderFromDocumentAndRoutedAndCallbacks",
   "testdata/conformance/bodies-and-responses.json#callback-response-valid",
 ]
 
@@ -264,6 +269,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestPHPConformanceParameters",
+  "core_test.go::TestLabelExplodeAndRepeatedQueryExplodeAndDiscriminatorNoOp",
   "testdata/conformance/parameters.json#param-path-style-simple-array",
   "testdata/conformance/parameters.json#param-path-style-label-no-explode",
   "testdata/conformance/parameters.json#param-path-style-label-explode",
@@ -289,6 +295,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestPHPConformanceParameters",
+  "core_test.go::TestLabelExplodeAndRepeatedQueryExplodeAndDiscriminatorNoOp",
   "testdata/conformance/parameters.json#param-query-style-form-no-explode",
   "testdata/conformance/parameters.json#param-query-style-space-delimited",
   "testdata/conformance/parameters.json#param-query-style-pipe-delimited",
@@ -394,6 +401,8 @@ status = "covered"
 core = true
 tests = [
   "conformance_test.go::TestPHPConformanceBodiesAndResponses",
+  "core_test.go::TestRequestBodyRequiredOptionalAndMultipartEdgeCases",
+  "security_test.go::TestSecuritySchemaStepBudgetUniqueItemsBudgetQueryAndBodyHardening",
   "testdata/conformance/bodies-and-responses.json#body-missing-content-type-header-fails",
   "testdata/conformance/bodies-and-responses.json#body-unexpected-content-type-fails",
   "testdata/conformance/bodies-and-responses.json#body-wildcard-content-type-precedence",
@@ -454,6 +463,7 @@ status = "covered"
 core = false
 tests = [
   "conformance_test.go::TestPHPConformanceBodiesAndResponses",
+  "core_test.go::TestRequestBodyRequiredOptionalAndMultipartEdgeCases",
   "testdata/conformance/bodies-and-responses.json#body-multipart-parsed-server-request-valid",
 ]
 
@@ -502,6 +512,11 @@ core = true
 tests = [
   "conformance_test.go::TestPHPConformanceSchemaKeywords",
   "core_test.go::TestServerRequestValidationCoreFlows",
+  "core_test.go::TestSchemaKeywordsMinMaxAdditionalPropertiesAndOAS31NullAndRefSiblings",
+  "testdata/conformance/schema-keywords.json#schema-min-max-length-multibyte-valid",
+  "testdata/conformance/schema-keywords.json#schema-max-length-exceeded",
+  "testdata/conformance/schema-keywords.json#schema-pattern-valid",
+  "testdata/conformance/schema-keywords.json#schema-pattern-invalid",
 ]
 
 [[ability]]
@@ -512,6 +527,10 @@ core = true
 tests = [
   "conformance_test.go::TestPHPConformanceSchemaKeywords",
   "core_test.go::TestServerRequestValidationCoreFlows",
+  "core_test.go::TestSchemaKeywordsMinMaxAdditionalPropertiesAndOAS31NullAndRefSiblings",
+  "testdata/conformance/schema-keywords.json#schema-array-min-max-unique-items-valid",
+  "testdata/conformance/schema-keywords.json#schema-array-unique-items-duplicate-fails",
+  "testdata/conformance/schema-keywords.json#schema-array-item-nested-breadcrumb",
 ]
 
 [[ability]]
@@ -522,6 +541,10 @@ core = true
 tests = [
   "conformance_test.go::TestPHPConformanceSchemaKeywords",
   "core_test.go::TestOpenAPI31AndSchemaKeywordsAndFormats",
+  "core_test.go::TestSchemaKeywordsMinMaxAdditionalPropertiesAndOAS31NullAndRefSiblings",
+  "testdata/conformance/schema-keywords.json#schema-object-min-max-properties-fails",
+  "testdata/conformance/schema-keywords.json#schema-object-additional-properties-false-fails",
+  "testdata/conformance/schema-keywords.json#schema-object-additional-properties-schema-validates-values",
 ]
 
 [[ability]]
@@ -619,7 +642,7 @@ upstream = "Discriminator keyword (stub no-op in upstream 0.24)"
 status = "covered"
 core = false
 tests = [
-  "core_test.go::TestOpenAPI31AndSchemaKeywordsAndFormats",
+  "core_test.go::TestLabelExplodeAndRepeatedQueryExplodeAndDiscriminatorNoOp",
 ]
 
 # ---------------------------------------------------------------------------
