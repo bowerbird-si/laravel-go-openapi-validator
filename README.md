@@ -6,10 +6,7 @@
 
 Go port of [`league/openapi-psr7-validator`](https://github.com/thephpleague/openapi-psr7-validator): validate HTTP requests and responses against OpenAPI 3.0 and 3.1 documents.
 
-It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
-that PHP itself generates.
-
-**Status:** in development, not released yet.
+The root package `openapivalidator` has no framework dependency and validates `net/http` requests, responses, callbacks, and standalone OpenAPI schemas against YAML or JSON specifications. The `laravelopenapivalidator` subpackage adds Laravel for Go v0.3.0 configuration, `web.Middleware`, `laravel-go-openapi-builder` integration, and response assertion helpers for tests.
 
 ## Quick start
 
@@ -22,18 +19,53 @@ package openapivalidator_test
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 
-	"github.com/bowerbird-si/laravel-go-openapi-validator"
+	openapivalidator "github.com/bowerbird-si/laravel-go-openapi-validator"
 )
 
-// The quick start: the README shows this example, and CI runs it.
-func Example() {
-	fmt.Println(openapivalidator.Version != "")
-	// Output: true
+func ExampleServerRequestValidator_Validate() {
+	const spec = `
+openapi: "3.0.3"
+info:
+  title: Example API
+  version: "1.0.0"
+paths:
+  /pets/{id}:
+    get:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: OK
+`
+
+	validator, err := openapivalidator.NewBuilder().
+		FromYAML(spec).
+		ServerRequestValidator()
+	if err != nil {
+		panic(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/pets/42", nil)
+	matched, err := validator.Validate(req)
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println(matched.String())
+	// Output:
+	// Request [get /pets/{id}]
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+The same code is in [`example_test.go`](example_test.go); CI compiles and runs it.
 
 ## PHP parity
 
@@ -49,11 +81,14 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+- **No Slim 3 adapter (`middleware.slim_adapter`):** PHP's `PSR15\SlimAdapter` adapts PSR-15 middleware to Slim 3 double-pass middleware. In Go, use `openapivalidator.ValidationMiddleware` for standard `net/http` handlers and `laravelopenapivalidator.Middleware()` for Laravel for Go `web.Middleware`.
+- **Per-builder format registry:** `ValidatorBuilder.WithFormat` and `NewFormatRegistry()` scope custom format registrations per validator instead of mutating a global static registry (`FormatsContainer::registerFormat`).
+- **Bounded `$ref`, document, and body limits:** Remote `$ref` URLs are rejected unconditionally, local file `$ref`s are confined to `AllowedRefDir` (or the loaded spec file's parent directory) via `os.OpenRoot`, and `Limits` caps document bytes, YAML alias expansions, `$ref` depth and steps, body bytes, multipart part counts, and schema recursion depth.
+- **No credential echo in security errors:** `SecurityValidator` errors never echo raw `Authorization`, API key, or cookie values.
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-openapi-validator/blob/main/docs/index.md).
+See the [guide](docs/index.md), starting with [Getting started](docs/getting-started.md) and [Configuration](docs/configuration.md).
 
 ## Compatibility
 

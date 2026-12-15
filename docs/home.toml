@@ -1,0 +1,78 @@
+tagline = "Go port of league/openapi-psr7-validator: validate HTTP requests and responses against OpenAPI 3.0 and 3.1 documents."
+lead = "Loads OpenAPI 3.0 and 3.1 YAML or JSON specifications with bounded local $ref resolution, matches templated paths and server base paths, validates parameters, security schemes, JSON/form/multipart bodies, and response status codes, and ships Laravel for Go middleware and test helpers. Verified against 137 PHP-generated fixtures."
+install = "go get github.com/bowerbird-si/laravel-go-openapi-validator"
+
+[[feature]]
+title = "OpenAPI 3.0 and 3.1 validation"
+text = "Validates path, query, header, and cookie parameters (with styles and explode), security schemes, request and response bodies, callbacks, and status codes."
+
+[[feature]]
+title = "Bounded local $ref and YAML safety"
+text = "Rejects remote $ref URLs, confines file $refs with os.OpenRoot, guards against YAML alias bombs and cycles, and caps body bytes and multipart part counts."
+
+[[feature]]
+title = "Structured pointer error reporting"
+text = "Typed ValidationError and SchemaError values report which part failed, the failing keyword or format, and the RFC 6901 JSON Pointer and breadcrumb chain."
+
+[[feature]]
+title = "Laravel for Go middleware and builder support"
+text = "Registers via laravelopenapivalidator.New(), validates requests and responses in web.Middleware, and compiles specs directly from laravel-go-openapi-builder."
+
+[[feature]]
+title = "One-line response assertions in tests"
+text = "AssertResponse and AssertBuilderResponse validate webtest.Response values against your application's OpenAPI document in integration tests."
+
+[[feature]]
+title = "Verified against 137 PHP fixtures"
+text = "Achieves full parity with league/openapi-psr7-validator 0.24 across 51 documented abilities, backed by 5 native Go fuzz targets."
+
+[[example]]
+title = "Validate an HTTP request"
+text = "Load a YAML or JSON specification and match and validate incoming net/http requests."
+lang = "go"
+code = '''
+validator, err := openapivalidator.NewBuilder().
+	FromYAML(spec).
+	ServerRequestValidator()
+if err != nil {
+	return err
+}
+
+matched, err := validator.Validate(req)
+if err != nil {
+	return err
+}
+fmt.Println(matched.String())
+'''
+
+[[example]]
+title = "Validate Laravel routes against your generated OpenAPI doc"
+text = "Pass an *openapibuilder.Document to laravelopenapivalidator.New() and attach Middleware() to your API router."
+lang = "go"
+code = '''
+opts := laravel.Options{
+	Packages: []laravel.Package{
+		laravelopenapivalidator.New(func(cfg *laravelopenapivalidator.Config) {
+			cfg.BuilderDocument = doc
+			cfg.ValidateRequests = true
+			cfg.ValidateResponses = true
+		}),
+	},
+	Routes: laravel.Routes{
+		API: func(route *routing.Router, _ *config.Config) {
+			route.Middleware(laravelopenapivalidator.Middleware()).Group(func(api *routing.Router) {
+				api.Get("/books/{id}", showBook)
+			})
+		},
+	},
+}
+'''
+
+[[example]]
+title = "Assert responses match the spec in tests"
+text = "Check webtest responses directly against an *openapibuilder.Document in Laravel for Go tests."
+lang = "go"
+code = '''
+res := client.Get("/api/books/42").AssertOK()
+laravelopenapivalidator.AssertBuilderResponse(t, doc, res)
+'''
