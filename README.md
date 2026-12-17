@@ -6,7 +6,7 @@
 
 Go port of [`league/openapi-psr7-validator`](https://github.com/thephpleague/openapi-psr7-validator): validate HTTP requests and responses against OpenAPI 3.0 and 3.1 documents.
 
-The root package `openapivalidator` has no framework dependency and validates `net/http` requests, responses, callbacks, and standalone OpenAPI schemas against YAML or JSON specifications. The `laravelopenapivalidator` subpackage adds Laravel for Go v0.3.0 configuration, `web.Middleware`, `laravel-go-openapi-builder` integration, and response assertion helpers for tests.
+The root package `openapivalidator` has no framework dependency and validates `net/http` requests, responses, callbacks, and standalone OpenAPI schemas against YAML or JSON specifications. The `laravelopenapivalidator` subpackage adds Laravel for Go v0.4.0 configuration, `web.Middleware`, `laravel-go-openapi-builder` integration, and response assertion helpers for tests.
 
 ## Quick start
 
@@ -97,7 +97,7 @@ See the [guide](docs/index.md), starting with [Getting started](docs/getting-sta
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-openapi-validator` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-openapi-validator` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

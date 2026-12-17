@@ -11,7 +11,7 @@ require (
 	github.com/bowerbird-si/laravel-go-json-schema v0.1.1
 	github.com/bowerbird-si/laravel-go-openapi-builder v0.1.0
 	github.com/bowerbird-si/laravel-go-uri v0.1.1
-	go.laravel.com v0.3.0
+	go.laravel.com v0.4.0
 	go.yaml.in/yaml/v3 v3.0.6
 )
 
