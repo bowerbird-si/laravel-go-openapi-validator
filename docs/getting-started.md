@@ -5,7 +5,7 @@ Install `laravel-go-openapi-validator`, validate a `net/http` request and respon
 ## Prerequisites
 
 - Go 1.27 or newer.
-- Optional: Laravel for Go `v0.3.0` (`go.laravel.com`) when importing `laravelopenapivalidator`.
+- Optional: Laravel for Go `v0.7.0` (`go.laravel.com`) when importing `laravelopenapivalidator`.
 
 ## Install
 

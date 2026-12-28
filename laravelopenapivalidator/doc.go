@@ -1,5 +1,5 @@
 // Package laravelopenapivalidator integrates openapivalidator with Laravel for
-// Go v0.3.0: environment-driven OPENAPI_VALIDATOR_* configuration,
+// Go v0.7.0: environment-driven OPENAPI_VALIDATOR_* configuration,
 // laravel.Package registration, request and response validation middleware
 // (web.Middleware), laravel-go-openapi-builder integration, and test assertion
 // helpers for webtest responses.

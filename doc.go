@@ -10,7 +10,7 @@
 // validator with custom format support; and provides net/http validation
 // middleware.
 //
-// For Laravel for Go v0.3.0 middleware, configuration, test helpers, and
+// For Laravel for Go v0.7.0 middleware, configuration, test helpers, and
 // laravel-go-openapi-builder integration, import the sibling package
 // github.com/bowerbird-si/laravel-go-openapi-validator/laravelopenapivalidator.
 //
